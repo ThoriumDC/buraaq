@@ -24,7 +24,11 @@ function Find-Clang {
 }
 
 function Link-Guest($ir, $exe) {
-    $libs = @("-lwininet", "-ladvapi32", "-lws2_32")
+    $libs = @(
+        "-D_CRT_SECURE_NO_WARNINGS",
+        "-lwininet", "-ladvapi32", "-lws2_32", "-lgdi32", "-luser32", "-lwinmm",
+        "-lole32", "-loleaut32", "-Wl,/STACK:16777216"
+    )
     & $Clang -Wno-override-module -Wno-deprecated-declarations -O2 -fuse-ld=lld -o $exe $ir @Rts @libs
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "clang link of $exe failed" }
 }

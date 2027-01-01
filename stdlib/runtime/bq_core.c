@@ -1,6 +1,6 @@
 /* Portable Buraaq runtime core: text, lists, maps, panic, tasks, mutexes,
- * channels. Host builds use malloc and pthreads. Chip builds define BQ_MCU
- * and supply bq_sys_write, bq_sys_alloc and bq_sys_halt. */
+ * channels. Host builds use malloc and the platform thread API. Chip builds
+ * define BQ_MCU and supply bq_sys_write, bq_sys_alloc and bq_sys_halt. */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -11,6 +11,11 @@
 void bq_sys_write(const char *s, uint32_t n);
 void *bq_sys_alloc(uint32_t n);
 void bq_sys_halt(int32_t code);
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #else
 #include <pthread.h>
 #endif
@@ -443,18 +448,56 @@ typedef struct {
     void *arg;
     void *result;
     int32_t done;
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    HANDLE th;
+    CRITICAL_SECTION mu;
+    CONDITION_VARIABLE cv;
+#elif !defined(BQ_MCU)
     pthread_t th;
     pthread_mutex_t mu;
     pthread_cond_t cv;
 #endif
 } BqTask;
 
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+static CRITICAL_SECTION g_tasks_mu;
+static INIT_ONCE g_tasks_once = INIT_ONCE_STATIC_INIT;
+static BqTask **g_tasks = NULL;
+static int32_t g_ntasks = 0;
+static int32_t g_task_cap = 0;
+
+static BOOL CALLBACK bq_tasks_mu_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    InitializeCriticalSection(&g_tasks_mu);
+    return TRUE;
+}
+
+static void bq_tasks_lock(void) {
+    InitOnceExecuteOnce(&g_tasks_once, bq_tasks_mu_init, NULL, NULL);
+    EnterCriticalSection(&g_tasks_mu);
+}
+
+static void bq_tasks_unlock(void) { LeaveCriticalSection(&g_tasks_mu); }
+
+static DWORD WINAPI task_tramp(LPVOID p) {
+    BqTask *t = (BqTask *)p;
+    t->result = t->fn(t->arg);
+    EnterCriticalSection(&t->mu);
+    t->done = 1;
+    WakeAllConditionVariable(&t->cv);
+    LeaveCriticalSection(&t->mu);
+    return 0;
+}
+#elif !defined(BQ_MCU)
 static pthread_mutex_t g_tasks_mu = PTHREAD_MUTEX_INITIALIZER;
 static BqTask **g_tasks = NULL;
 static int32_t g_ntasks = 0;
 static int32_t g_task_cap = 0;
+
+static void bq_tasks_lock(void) { pthread_mutex_lock(&g_tasks_mu); }
+static void bq_tasks_unlock(void) { pthread_mutex_unlock(&g_tasks_mu); }
 
 static void *task_tramp(void *p) {
     BqTask *t = (BqTask *)p;
@@ -474,17 +517,31 @@ void *bq_spawn(void *fn, void *arg) {
 #ifdef BQ_MCU
     t->result = t->fn(t->arg);
     t->done = 1;
-#else
-    pthread_mutex_init(&t->mu, NULL);
-    pthread_cond_init(&t->cv, NULL);
-    pthread_create(&t->th, NULL, task_tramp, t);
-    pthread_mutex_lock(&g_tasks_mu);
+#elif defined(_WIN32)
+    InitializeCriticalSection(&t->mu);
+    InitializeConditionVariable(&t->cv);
+    t->th = CreateThread(NULL, 0, task_tramp, t, 0, NULL);
+    if (!t->th) {
+        t->done = 1;
+    }
+    bq_tasks_lock();
     if (g_ntasks == g_task_cap) {
         g_task_cap = g_task_cap ? g_task_cap * 2 : 4;
         g_tasks = (BqTask **)realloc(g_tasks, (size_t)g_task_cap * sizeof(BqTask *));
     }
     g_tasks[g_ntasks++] = t;
-    pthread_mutex_unlock(&g_tasks_mu);
+    bq_tasks_unlock();
+#else
+    pthread_mutex_init(&t->mu, NULL);
+    pthread_cond_init(&t->cv, NULL);
+    pthread_create(&t->th, NULL, task_tramp, t);
+    bq_tasks_lock();
+    if (g_ntasks == g_task_cap) {
+        g_task_cap = g_task_cap ? g_task_cap * 2 : 4;
+        g_tasks = (BqTask **)realloc(g_tasks, (size_t)g_task_cap * sizeof(BqTask *));
+    }
+    g_tasks[g_ntasks++] = t;
+    bq_tasks_unlock();
 #endif
     return t;
 }
@@ -492,7 +549,16 @@ void *bq_spawn(void *fn, void *arg) {
 void *bq_join(void *task) {
     BqTask *t = (BqTask *)task;
     if (!t) return NULL;
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    EnterCriticalSection(&t->mu);
+    while (!t->done) SleepConditionVariableCS(&t->cv, &t->mu, INFINITE);
+    LeaveCriticalSection(&t->mu);
+    if (t->th) {
+        WaitForSingleObject(t->th, INFINITE);
+        CloseHandle(t->th);
+        t->th = NULL;
+    }
+#elif !defined(BQ_MCU)
     pthread_mutex_lock(&t->mu);
     while (!t->done) pthread_cond_wait(&t->cv, &t->mu);
     pthread_mutex_unlock(&t->mu);
@@ -505,20 +571,22 @@ void *bq_join(void *task) {
 void bq_tasks_wait(void) {
 #ifndef BQ_MCU
     for (;;) {
-        pthread_mutex_lock(&g_tasks_mu);
+        bq_tasks_lock();
         if (g_ntasks == 0) {
-            pthread_mutex_unlock(&g_tasks_mu);
+            bq_tasks_unlock();
             return;
         }
         BqTask *t = g_tasks[--g_ntasks];
-        pthread_mutex_unlock(&g_tasks_mu);
+        bq_tasks_unlock();
         if (t->th) bq_join(t);
     }
 #endif
 }
 
 typedef struct {
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    CRITICAL_SECTION mu;
+#elif !defined(BQ_MCU)
     pthread_mutex_t mu;
 #endif
     void *val;
@@ -530,7 +598,9 @@ void *bq_mutex_new(const void *val, int32_t size) {
     m->size = size;
     m->val = bq_alloc((uint32_t)size);
     if (val) memcpy(m->val, val, (size_t)size);
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    InitializeCriticalSection(&m->mu);
+#elif !defined(BQ_MCU)
     pthread_mutex_init(&m->mu, NULL);
 #endif
     return m;
@@ -538,7 +608,9 @@ void *bq_mutex_new(const void *val, int32_t size) {
 
 void *bq_mutex_lock(void *mutex) {
     BqMutex *m = (BqMutex *)mutex;
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    EnterCriticalSection(&m->mu);
+#elif !defined(BQ_MCU)
     pthread_mutex_lock(&m->mu);
 #endif
     return m;
@@ -552,7 +624,12 @@ void *bq_mutex_value(void *mutex) {
 
 void bq_mutex_unlock(void *mutex) {
     BqMutex *m = (BqMutex *)mutex;
-#ifndef BQ_MCU
+#ifdef BQ_MCU
+    (void)m;
+#endif
+#if !defined(BQ_MCU) && defined(_WIN32)
+    LeaveCriticalSection(&m->mu);
+#elif !defined(BQ_MCU)
     pthread_mutex_unlock(&m->mu);
 #endif
 }
@@ -564,7 +641,10 @@ typedef struct {
     int32_t elem;
     uint8_t *data;
     int32_t closed;
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    CRITICAL_SECTION mu;
+    CONDITION_VARIABLE cv;
+#elif !defined(BQ_MCU)
     pthread_mutex_t mu;
     pthread_cond_t cv;
 #endif
@@ -577,7 +657,10 @@ void *bq_chan_new(int32_t cap, int32_t elem) {
     c->cap = cap > 0 ? cap : 1;
     c->elem = elem > 0 ? elem : 1;
     c->data = (uint8_t *)bq_alloc((uint32_t)c->cap * (uint32_t)c->elem);
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    InitializeCriticalSection(&c->mu);
+    InitializeConditionVariable(&c->cv);
+#elif !defined(BQ_MCU)
     pthread_mutex_init(&c->mu, NULL);
     pthread_cond_init(&c->cv, NULL);
 #endif
@@ -586,12 +669,17 @@ void *bq_chan_new(int32_t cap, int32_t elem) {
 
 int32_t bq_chan_send(void *chan, const void *val) {
     BqChan *c = (BqChan *)chan;
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    EnterCriticalSection(&c->mu);
+    while (c->len == c->cap && !c->closed) SleepConditionVariableCS(&c->cv, &c->mu, INFINITE);
+#elif !defined(BQ_MCU)
     pthread_mutex_lock(&c->mu);
     while (c->len == c->cap && !c->closed) pthread_cond_wait(&c->cv, &c->mu);
 #endif
     if (c->closed) {
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+        LeaveCriticalSection(&c->mu);
+#elif !defined(BQ_MCU)
         pthread_mutex_unlock(&c->mu);
 #endif
         return 0;
@@ -599,7 +687,10 @@ int32_t bq_chan_send(void *chan, const void *val) {
     int32_t tail = (c->head + c->len) % c->cap;
     memcpy(c->data + (size_t)tail * (size_t)c->elem, val, (size_t)c->elem);
     c->len++;
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    WakeAllConditionVariable(&c->cv);
+    LeaveCriticalSection(&c->mu);
+#elif !defined(BQ_MCU)
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
 #endif
@@ -609,12 +700,17 @@ int32_t bq_chan_send(void *chan, const void *val) {
 /* Returns 1 and writes the value, or 0 when the channel is closed and empty. */
 int32_t bq_chan_recv(void *chan, void *out) {
     BqChan *c = (BqChan *)chan;
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    EnterCriticalSection(&c->mu);
+    while (c->len == 0 && !c->closed) SleepConditionVariableCS(&c->cv, &c->mu, INFINITE);
+#elif !defined(BQ_MCU)
     pthread_mutex_lock(&c->mu);
     while (c->len == 0 && !c->closed) pthread_cond_wait(&c->cv, &c->mu);
 #endif
     if (c->len == 0) {
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+        LeaveCriticalSection(&c->mu);
+#elif !defined(BQ_MCU)
         pthread_mutex_unlock(&c->mu);
 #endif
         return 0;
@@ -622,7 +718,10 @@ int32_t bq_chan_recv(void *chan, void *out) {
     memcpy(out, c->data + (size_t)c->head * (size_t)c->elem, (size_t)c->elem);
     c->head = (c->head + 1) % c->cap;
     c->len--;
-#ifndef BQ_MCU
+#if !defined(BQ_MCU) && defined(_WIN32)
+    WakeAllConditionVariable(&c->cv);
+    LeaveCriticalSection(&c->mu);
+#elif !defined(BQ_MCU)
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
 #endif
@@ -631,15 +730,34 @@ int32_t bq_chan_recv(void *chan, void *out) {
 
 #ifndef BQ_MCU
 char *bq_read_stdin_line(void) {
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n = getline(&line, &cap, stdin);
-    if (n < 0) {
-        free(line);
-        return bq_concat(":quit", "");
+    size_t cap = 128;
+    size_t n = 0;
+    char *line = (char *)malloc(cap);
+    if (!line) return bq_concat(":quit", "");
+    for (;;) {
+        int c = fgetc(stdin);
+        if (c == EOF) {
+            if (n == 0) {
+                free(line);
+                return bq_concat(":quit", "");
+            }
+            break;
+        }
+        if (c == '\n') break;
+        if (n + 1 >= cap) {
+            size_t ncap = cap * 2;
+            char *grown = (char *)realloc(line, ncap);
+            if (!grown) {
+                free(line);
+                return bq_concat(":quit", "");
+            }
+            line = grown;
+            cap = ncap;
+        }
+        line[n++] = (char)c;
     }
-    if (n > 0 && line[n - 1] == '\n') line[--n] = 0;
-    if (n > 0 && line[n - 1] == '\r') line[--n] = 0;
+    if (n > 0 && line[n - 1] == '\r') n--;
+    line[n] = 0;
     char *out = bq_concat(line, "");
     free(line);
     return out;

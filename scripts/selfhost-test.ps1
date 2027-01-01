@@ -25,6 +25,7 @@ function Find-Clang {
 }
 
 function Dedupe-LlDeclares([string]$path) {
+    if (-not (Test-Path $path)) { throw "missing LLVM IR $path" }
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($line in [System.IO.File]::ReadLines($path)) {
@@ -38,7 +39,11 @@ function Dedupe-LlDeclares([string]$path) {
 
 function Link-Guest($ir, $exe) {
     if ($ir -like "*.ll") { Dedupe-LlDeclares $ir }
-    $libs = @("-lwininet", "-ladvapi32", "-lws2_32")
+    $libs = @(
+        "-D_CRT_SECURE_NO_WARNINGS",
+        "-lwininet", "-ladvapi32", "-lws2_32", "-lgdi32", "-luser32", "-lwinmm",
+        "-lole32", "-loleaut32", "-Wl,/STACK:16777216"
+    )
     $lld = @()
     $clangDir = Split-Path $Clang
     $lldLink = Join-Path $clangDir "lld-link.exe"
@@ -124,9 +129,10 @@ $Ir = Join-Path $Work "guest.ll"
 $Err = Join-Path $Work "guest.err"
 $Product = Join-Path $Work "product.exe"
 
-$code = Invoke-Native $Stage0 @("build", $GuestSrc, "--emit-ir", "-o", $Ir) (Join-Path $Work "guest.out") $Err
-if ($code -ne 0) {
-    throw "stage0 llvm of the guest failed: $(Get-Content -Raw $Err -ErrorAction SilentlyContinue)"
+$GuestOut = Join-Path $Work "guest.out"
+$code = Invoke-Native $Stage0 @("build", $GuestSrc, "--emit-ir", "-o", $Ir) $GuestOut $Err
+if ($code -ne 0 -or -not (Test-Path $Ir)) {
+    throw "stage0 llvm of the guest failed code=$code err=$(Get-Content -Raw $Err -ErrorAction SilentlyContinue) out=$(Get-Content -Raw $GuestOut -ErrorAction SilentlyContinue)"
 }
 Link-Guest $Ir $Product
 
@@ -135,9 +141,10 @@ Assert-Selftest $Product "product"
 $Ir2 = Join-Path $Work "guest2.ll"
 $Err2 = Join-Path $Work "guest2.err"
 $Stage1 = Join-Path $Work "stage1.exe"
-$code = Invoke-Native $Product @("build", $GuestSrc, "--emit-ir", "-o", $Ir2) (Join-Path $Work "guest2.out") $Err2
-if ($code -ne 0) {
-    throw "product llvm of the guest failed: $(Get-Content -Raw $Err2 -ErrorAction SilentlyContinue)"
+$GuestOut2 = Join-Path $Work "guest2.out"
+$code = Invoke-Native $Product @("build", $GuestSrc, "--emit-ir", "-o", $Ir2) $GuestOut2 $Err2
+if ($code -ne 0 -or -not (Test-Path $Ir2)) {
+    throw "product llvm of the guest failed code=$code err=$(Get-Content -Raw $Err2 -ErrorAction SilentlyContinue) out=$(Get-Content -Raw $GuestOut2 -ErrorAction SilentlyContinue)"
 }
 Link-Guest $Ir2 $Stage1
 Assert-Selftest $Stage1 "stage1"

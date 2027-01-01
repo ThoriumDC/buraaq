@@ -76,6 +76,10 @@ jobs:
           & $clang -o $exe $c
           if ($LASTEXITCODE -ne 0) { throw "tiny c link failed $LASTEXITCODE" }
           Write-Host "tiny c ok"
+          $core = Join-Path $env:TEMP "bq-core-probe.exe"
+          & $clang -c -D_CRT_SECURE_NO_WARNINGS -o "$core.obj" stdlib/runtime/bq_core.c
+          if ($LASTEXITCODE -ne 0) { throw "bq_core.c compile failed $LASTEXITCODE" }
+          Write-Host "bq_core ok"
       - name: Self-host tests
         if: runner.os == 'Windows'
         shell: powershell

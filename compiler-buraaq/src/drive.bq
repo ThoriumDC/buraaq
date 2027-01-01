@@ -15,7 +15,18 @@ fn clang_bin() -> text {
     if len(c) > 0 {
         return c
     }
+    stock = "C:\\Program Files\\LLVM\\bin\\clang.exe"
+    if exists(stock) {
+        return stock
+    }
     return "clang"
+}
+
+fn windows_host() -> int {
+    if getenv("OS") == "Windows_NT" {
+        return 1
+    }
+    return 0
 }
 
 fn work_ll(src: text) -> text {
@@ -68,6 +79,12 @@ fn link_host(ll: text, out: text, release: int) -> int {
     } else {
         argv_push(h, "-O0")
     }
+    if windows_host() == 1 {
+        argv_push(h, "-D_CRT_SECURE_NO_WARNINGS")
+        if exists("C:\\Program Files\\LLVM\\bin\\lld-link.exe") {
+            argv_push(h, "-fuse-ld=lld")
+        }
+    }
     argv_push(h, "-o")
     argv_push(h, out)
     argv_push(h, ll)
@@ -103,8 +120,20 @@ fn link_host(ll: text, out: text, release: int) -> int {
         argv_push(h, hal)
         eprintln("chip {chip}: host emulator, not a board image")
     }
-    argv_push(h, "-lm")
-    argv_push(h, "-lpthread")
+    if windows_host() == 1 {
+        argv_push(h, "-lwininet")
+        argv_push(h, "-ladvapi32")
+        argv_push(h, "-lws2_32")
+        argv_push(h, "-lgdi32")
+        argv_push(h, "-luser32")
+        argv_push(h, "-lwinmm")
+        argv_push(h, "-lole32")
+        argv_push(h, "-loleaut32")
+        argv_push(h, "-Wl,/STACK:16777216")
+    } else {
+        argv_push(h, "-lm")
+        argv_push(h, "-lpthread")
+    }
     code = argv_run(h)
     argv_free(h)
     return code
@@ -135,7 +164,10 @@ pub fn compile_file(src: text, emit_ir: int, strict: int) -> text {
             ll = src + ".ll"
         }
     }
-    write(ll, ir)
+    if !write(ll, ir) {
+        eprintln("cannot write {ll}")
+        return ""
+    }
     return ll
 }
 

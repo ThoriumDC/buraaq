@@ -26,7 +26,11 @@ $clang = @(
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $clang) { $clang = "clang" }
 
-$libs = @("-lwininet", "-ladvapi32", "-lws2_32")
+$libs = @(
+    "-D_CRT_SECURE_NO_WARNINGS",
+    "-lwininet", "-ladvapi32", "-lws2_32", "-lgdi32", "-luser32", "-lwinmm",
+    "-lole32", "-loleaut32", "-Wl,/STACK:16777216"
+)
 $rts = @(
     "bq_core.c", "buraaq_rt.c", "buraaq_std.c", "buraaq_board.c", "buraaq_grid.c",
     "buraaq_hold.c", "buraaq_stream.c", "buraaq_gfx.c", "buraaq_lumen.c",

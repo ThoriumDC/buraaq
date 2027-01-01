@@ -24,6 +24,7 @@ function Find-Clang {
 }
 
 function Dedupe-LlDeclares([string]$path) {
+    if (-not (Test-Path $path)) { throw "missing LLVM IR $path" }
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($line in [System.IO.File]::ReadLines($path)) {
@@ -37,7 +38,11 @@ function Dedupe-LlDeclares([string]$path) {
 
 function Link-Guest($ir, $exe) {
     if ($ir -like "*.ll") { Dedupe-LlDeclares $ir }
-    $libs = @("-lwininet", "-ladvapi32", "-lws2_32")
+    $libs = @(
+        "-D_CRT_SECURE_NO_WARNINGS",
+        "-lwininet", "-ladvapi32", "-lws2_32", "-lgdi32", "-luser32", "-lwinmm",
+        "-lole32", "-loleaut32", "-Wl,/STACK:16777216"
+    )
     $lld = @()
     $clangDir = Split-Path $Clang
     $lldLink = Join-Path $clangDir "lld-link.exe"
@@ -99,7 +104,7 @@ function Find-Compiler {
 
 function Plant-Sysroot($exe) {
     $here = Split-Path $exe
-    $rt = Join-Path $here "sysroot\runtime\buraaq_rt.c"
+    $rt = Join-Path $here "sysroot\runtime\bq_core.c"
     if (Test-Path $rt) { return }
     $sys = Join-Path $here "sysroot"
     New-Item -ItemType Directory -Force -Path $sys | Out-Null
