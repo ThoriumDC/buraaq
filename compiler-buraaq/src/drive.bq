@@ -218,6 +218,10 @@ pub fn cmd_run(src: text, release: int, strict: int) -> int {
     argv_push(h, default_out(src))
     code = argv_run(h)
     argv_free(h)
+    if code < 0 {
+        eprintln("cannot run {default_out(src)}")
+        return 1
+    }
     return code
 }
 
