@@ -8,6 +8,7 @@ extern c {
     fn buraaq_text_byte(s: c.text, i: c.int) -> c.int
     fn buraaq_text_slice(s: c.text, start: c.int, end: c.int) -> c.text
     fn buraaq_char(b: c.int) -> c.text
+    fn bq_text_from(b: List[byte], lo: c.int, hi: c.int) -> c.text
 }
 
 # One-character text from a byte value. Useful for characters that cannot be
@@ -50,4 +51,25 @@ pub fn byte(s: text, i: int) -> int {
 
 pub fn slice(s: text, start: int, end: int) -> text {
     unsafe { buraaq_text_slice(s.to_c(), start, end) }
+}
+
+# Text made of the bytes in `b[lo..hi]`. Out-of-range ends are clamped.
+pub fn text_from(b: List[byte], lo: int, hi: int) -> text {
+    unsafe { bq_text_from(b, lo, hi) }
+}
+
+pub fn contains(s: text, part: text) -> bool {
+    n = len(s)
+    m = len(part)
+    if m == 0 {
+        return true
+    }
+    mut i = 0
+    while i + m <= n {
+        if slice(s, i, i + m) == part {
+            return true
+        }
+        i = i + 1
+    }
+    return false
 }

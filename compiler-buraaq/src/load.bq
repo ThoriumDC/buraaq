@@ -1,0 +1,372 @@
+# Modules and name lookup. Every file is a module with its own names; a name is
+# looked for in the module itself, then its `use` lines, then among the names
+# that exactly one std module exports.
+module load
+
+use ast
+use lex
+use parse
+use std.fs.{read, exists}
+use std.io.eprintln
+use std.os.{arg, getenv}
+use std.text.{slice, contains}
+
+# First item of each module.
+pub static M_ITEMS: List[int] = []
+static M_INDEX: Map[text, int] = {}
+static SYM: Map[text, int] = {}
+static IMPORTS: Map[text, int] = {}
+static MODREF: Map[text, int] = {}
+static GLOBS: List[List[int]] = []
+static STDN: Map[text, int] = {}
+static STDWHERE: Map[text, text] = {}
+# Methods: "type declaration . name", or "#primitive . name".
+pub static METHODS: Map[text, int] = {}
+pub static IMPLS: Map[text, int] = {}
+static DIR: List[text] = ["", ""]
+
+static STD_MODS: List[text] = ["io", "fs", "text", "os", "math", "grid", "hold", "stream", "keel", "service", "http", "json", "crypto", "time", "net", "db", "led", "chip", "ai", "process", "collections", "sync", "async", "thread", "lumen", "flowdesk", "gfx"]
+
+pub fn load_reset() {
+    M_ITEMS.clear()
+    M_INDEX.clear()
+    SYM.clear()
+    IMPORTS.clear()
+    MODREF.clear()
+    GLOBS.clear()
+    STDN.clear()
+    STDWHERE.clear()
+    METHODS.clear()
+    IMPLS.clear()
+    lex_reset()
+    ast_reset()
+}
+
+pub fn dir_of(path: text) -> text {
+    b = path.bytes()
+    mut i = b.len() - 1
+    while i >= 0 {
+        if int(b[i]) == 47 || int(b[i]) == 92 {
+            return slice(path, 0, i + 1)
+        }
+        i = i - 1
+    }
+    return ""
+}
+
+# The directory holding `src/` and `runtime/` of the standard library.
+pub fn sysroot() -> text {
+    if DIR[1] != "" {
+        return DIR[1]
+    }
+    here = dir_of(arg(0))
+    root = getenv("BURAAQ_ROOT")
+    cands: List[text] = [getenv("BURAAQ_SYSROOT")]
+    if root != "" {
+        cands.push(root + "/stdlib")
+    }
+    cands.push(here + "sysroot")
+    cands.push(here + "../stdlib")
+    cands.push(here + "../../stdlib")
+    cands.push("stdlib")
+    cands.push("../stdlib")
+    cands.push("../../stdlib")
+    for c in cands {
+        if c != "" && exists(c + "/runtime/bq_core.c") {
+            DIR[1] = c
+            return c
+        }
+    }
+    return ""
+}
+
+pub fn item_mod(n: int) -> int {
+    return ND[n] >> 8
+}
+
+pub fn is_std_item(n: int) -> bool {
+    return F_STD[item_mod(n)] == 1
+}
+
+pub fn flag(n: int, f: int) -> bool {
+    return (ND[n] & f) != 0
+}
+
+fn bind_item(m: int, n: int) {
+    key = "{m}:{NS[n]}"
+    if SYM.has(key) {
+        err_at("E0108", "`{NS[n]}` is already defined in this file", NT[n])
+        return
+    }
+    SYM[key] = n
+}
+
+fn index_items(m: int) {
+    mut n = M_ITEMS[m]
+    while n != 0 {
+        kd = NK[n]
+        if kd == I_EXTERN {
+            mut f = NB[n]
+            while f != 0 {
+                ND[f] = (ND[f] & 255) | FL_EXTERN | (m << 8)
+                key = "{m}:{NS[f]}"
+                if !SYM.has(key) {
+                    SYM[key] = f
+                }
+                f = NX[f]
+            }
+        } elif kd == I_USE || kd == I_IMPL || kd == I_TEST {
+            ND[n] = (ND[n] & 255) | (m << 8)
+            mut f = NB[n]
+            while f != 0 && kd == I_IMPL {
+                ND[f] = (ND[f] & 255) | (m << 8)
+                f = NX[f]
+            }
+        } else {
+            ND[n] = (ND[n] & 255) | (m << 8)
+            bind_item(m, n)
+            if kd == I_STRUCT || kd == I_ENUM || kd == I_TRAIT {
+                mut f = NB[n]
+                if kd == I_TRAIT {
+                    f = NA[n]
+                }
+                while f != 0 {
+                    ND[f] = (ND[f] & 255) | (m << 8)
+                    if kd != I_TRAIT {
+                        METHODS["{n}.{NS[f]}"] = f
+                    }
+                    f = NX[f]
+                }
+            }
+        }
+        n = NX[n]
+    }
+}
+
+fn add_module(name: text, path: text, src: text, is_std: int) -> int {
+    m = lex_source(path, src, name, is_std)
+    M_INDEX["{is_std}/{name}"] = m
+    M_ITEMS.push(0)
+    GLOBS.push([])
+    M_ITEMS[m] = parse_tokens(m)
+    index_items(m)
+    return m
+}
+
+fn std_leaf(path: text) -> text {
+    b = path.bytes()
+    if b.len() > 4 && slice(path, 0, 4) == "std." {
+        return slice(path, 4, b.len())
+    }
+    return ""
+}
+
+fn std_module(leaf: text) -> int {
+    key = "1/{leaf}"
+    if M_INDEX.has(key) {
+        return M_INDEX[key]
+    }
+    return -1
+}
+
+fn split_last(path: text) -> List[text] {
+    b = path.bytes()
+    mut i = b.len() - 1
+    while i > 0 {
+        if int(b[i]) == 46 {
+            return [slice(path, 0, i), slice(path, i + 1, b.len())]
+        }
+        i = i - 1
+    }
+    return ["", path]
+}
+
+fn dotted_file(dotted: text) -> text {
+    b = dotted.bytes()
+    out: List[byte] = []
+    for c in b {
+        if int(c) == 46 {
+            out.push(byte(47))
+        } else {
+            out.push(c)
+        }
+    }
+    return text_from(out, 0, out.len()) + ".bq"
+}
+
+fn module_file(dotted: text) -> text {
+    rel = dotted_file(dotted)
+    a = DIR[0] + rel
+    if exists(a) {
+        return a
+    }
+    c = DIR[0] + "src/" + rel
+    if exists(c) {
+        return c
+    }
+    return ""
+}
+
+# Module number for a dotted path, loading the file when needed; -1 if absent.
+fn find_module(path: text) -> int {
+    if M_INDEX.has("0/{path}") {
+        return M_INDEX["0/{path}"]
+    }
+    mut leaf = std_leaf(path)
+    if leaf != "" {
+        found = std_module(leaf)
+        if found >= 0 {
+            return found
+        }
+        nested = sysroot() + "/src/" + dotted_file(leaf)
+        if exists(nested) {
+            m = add_module(leaf, nested, read(nested), 1)
+            resolve_uses(m)
+            return m
+        }
+        return -1
+    }
+    file = module_file(path)
+    if file != "" {
+        m = add_module(path, file, read(file), 0)
+        resolve_uses(m)
+        return m
+    }
+    return std_module(path)
+}
+
+fn import_name(m: int, src: int, name: text, tok: int) {
+    key = "{src}:{name}"
+    if SYM.has(key) {
+        IMPORTS["{m}>{name}"] = SYM[key]
+        return
+    }
+    if name == "Mutex" || name == "Channel" || name == "List" || name == "Map" {
+        return
+    }
+    err_at("E0101", "module `{F_MOD[src]}` has nothing named `{name}`", tok)
+}
+
+fn resolve_uses(m: int) {
+    mut n = M_ITEMS[m]
+    while n != 0 {
+        if NK[n] == I_USE {
+            path = NS[n]
+            mut target = find_module(path)
+            if target >= 0 {
+                if NB[n] == 0 {
+                    GLOBS[m].push(target)
+                    parts = split_last(path)
+                    MODREF["{m}>{parts[1]}"] = target
+                }
+                mut x = NB[n]
+                while x != 0 {
+                    import_name(m, target, NS[x], NT[x])
+                    x = NX[x]
+                }
+            } else {
+                parts = split_last(path)
+                if parts[0] != "" && parts[0] != "std" {
+                    target = find_module(parts[0])
+                }
+                if target >= 0 && NB[n] == 0 {
+                    import_name(m, target, parts[1], NT[n])
+                } else {
+                    err_at("E0109", "cannot find module `{path}`", NT[n])
+                }
+            }
+        }
+        n = NX[n]
+    }
+}
+
+# Load the standard library index, then the program rooted at `path`.
+pub fn load_program(path: text, src: text) -> int {
+    root = sysroot()
+    for leaf in STD_MODS {
+        file = "{root}/src/{leaf}.bq"
+        if exists(file) {
+            m = add_module(leaf, file, read(file), 1)
+            mut n = M_ITEMS[m]
+            while n != 0 {
+                if flag(n, FL_PUB) && leaf != "service" {
+                    if STDN.has(NS[n]) {
+                        STDWHERE[NS[n]] = "{STDWHERE[NS[n]]} or `use {leaf}`"
+                        STDN[NS[n]] = 0
+                    } else {
+                        STDN[NS[n]] = n
+                        STDWHERE[NS[n]] = "`use {leaf}`"
+                    }
+                }
+                n = NX[n]
+            }
+        }
+    }
+    for m in 0..M_ITEMS.len() {
+        resolve_uses(m)
+    }
+    DIR[0] = dir_of(path)
+    entry = add_module("main", path, src, 0)
+    resolve_uses(entry)
+    return entry
+}
+
+pub fn find_modref(m: int, name: text) -> int {
+    key = "{m}>{name}"
+    if MODREF.has(key) {
+        return MODREF[key]
+    }
+    return -1
+}
+
+pub fn item_in(m: int, name: text) -> int {
+    key = "{m}:{name}"
+    if SYM.has(key) {
+        return SYM[key]
+    }
+    return 0
+}
+
+fn check_pub(d: int, m: int, tok: int) -> int {
+    if item_mod(d) != m && !flag(d, FL_PUB) && !flag(d, FL_EXTERN) && F_STD[m] == 0 {
+        warn_at("W0106", "`{NS[d]}` is private to module `{F_MOD[item_mod(d)]}`; mark it `pub`", tok)
+    }
+    return d
+}
+
+# The item `name` refers to in module `m`, or 0.
+pub fn find_item(name: text, m: int, tok: int) -> int {
+    own = "{m}:{name}"
+    if SYM.has(own) {
+        return SYM[own]
+    }
+    imp = "{m}>{name}"
+    if IMPORTS.has(imp) {
+        return check_pub(IMPORTS[imp], m, tok)
+    }
+    for g in GLOBS[m] {
+        key = "{g}:{name}"
+        if SYM.has(key) {
+            return check_pub(SYM[key], m, tok)
+        }
+    }
+    if STDN.has(name) {
+        d = STDN[name]
+        if d != 0 {
+            return d
+        }
+        if F_STD[m] == 0 {
+            err_at("E0110", "`{name}` is exported by more than one std module; write {STDWHERE[name]}", tok)
+        }
+    }
+    # A module that was loaded for this program, without an explicit name.
+    for g in 0..M_ITEMS.len() {
+        if F_STD[g] == 0 {
+            key = "{g}:{name}"
+            if SYM.has(key) {
+                return check_pub(SYM[key], m, tok)
+            }
+        }
+    }
+    return 0
+}

@@ -1,0 +1,185 @@
+# Syntax tree. A node is an index into these parallel lists; 0 means "none".
+# Every node has the same shape: a kind, six child slots, a text, the token it
+# came from, and a link to the next sibling. Uniform nodes let one walker visit
+# any tree, which is how captures and generic parameters are collected.
+module ast
+
+pub static NK: List[int] = [0]
+pub static NA: List[int] = [0]
+pub static NB: List[int] = [0]
+pub static NC: List[int] = [0]
+pub static ND: List[int] = [0]
+pub static NE: List[int] = [0]
+pub static NF: List[int] = [0]
+pub static NS: List[text] = [""]
+pub static NT: List[int] = [0]
+pub static NX: List[int] = [0]
+
+# Expressions.
+pub const E_INT: int = 1
+pub const E_FLOAT: int = 2
+pub const E_STR: int = 3
+# B: parts
+pub const E_INTERP: int = 4
+pub const E_CHAR: int = 5
+pub const E_BOOL: int = 6
+pub const E_NONE: int = 7
+pub const E_NAME: int = 8
+# S: operator, A: operand
+pub const E_UN: int = 9
+# S: operator, A, B
+pub const E_BIN: int = 10
+# A: callee, B: arguments
+pub const E_CALL: int = 11
+# A: base, S: field
+pub const E_FIELD: int = 12
+# A: base, B: index
+pub const E_INDEX: int = 13
+# `x[]`
+pub const E_DEREF: int = 14
+# A: type, B: field initialisers
+pub const E_STRUCT: int = 15
+pub const E_FINIT: int = 16
+pub const E_LIST: int = 17
+pub const E_MAP: int = 18
+pub const E_KV: int = 19
+# A: condition, B: then block, C: else (block or if)
+pub const E_IF: int = 20
+# A: scrutinee, B: arms
+pub const E_MATCH: int = 21
+# A: patterns, B: guard, C: body expression
+pub const E_ARM: int = 22
+pub const E_BLOCK: int = 23
+pub const E_UNSAFE: int = 24
+pub const E_TRY: int = 25
+# A: value, B: type
+pub const E_CAST: int = 26
+# S: "ref" or "ref mut"
+pub const E_REF: int = 27
+pub const E_GIVE: int = 28
+# A: block
+pub const E_SPAWN: int = 29
+pub const E_AWAIT: int = 30
+# S: "some", "ok" or "err"
+pub const E_WRAP: int = 31
+# `.Variant`
+pub const E_DOT: int = 32
+# B: type
+pub const E_TYPE: int = 33
+# `[value; count]`
+pub const E_FILL: int = 34
+# A: value, S: format spec
+pub const E_FMT: int = 35
+pub const E_BYTES: int = 36
+# S: ".." or "..="
+pub const E_RANGE: int = 37
+
+# Statements.
+# S: name, A: type, B: value, C: 1 when `mut`, D: 1 ref, 2 ref mut
+pub const S_LET: int = 50
+# A: target, B: value, S: operator
+pub const S_ASSIGN: int = 51
+pub const S_RETURN: int = 52
+pub const S_BREAK: int = 53
+pub const S_CONTINUE: int = 54
+pub const S_WHILE: int = 55
+pub const S_LOOP: int = 56
+# S: name, A: iterable, B: body, C: second name node, D: 1 when parallel
+pub const S_FOR: int = 57
+pub const S_DEFER: int = 58
+pub const S_RAISE: int = 59
+pub const S_EXPR: int = 60
+
+# Patterns.
+pub const P_WILD: int = 70
+pub const P_BIND: int = 71
+# S: variant, A: sub-patterns, C: 1 for `{ name }` form
+pub const P_VARIANT: int = 72
+pub const P_LIT: int = 73
+pub const P_RANGE: int = 74
+
+# Types.
+# S: name, B: arguments
+pub const T_NAME: int = 80
+pub const T_PTR: int = 81
+pub const T_FN: int = 82
+pub const T_DYN: int = 83
+
+# Items.
+# S: name, A: parameters, B: return type, C: body, D: flags, E: type parameters, F: throws type
+pub const I_FN: int = 90
+# S: name, A: type, C: mode (0 value, 1 ref, 2 ref mut, 3 mut)
+pub const I_PARAM: int = 91
+# S: name, A: fields, B: methods, C: drop body, D: flags, E: type parameters
+pub const I_STRUCT: int = 92
+pub const I_FIELD: int = 93
+pub const I_ENUM: int = 94
+# S: name, A: fields, C: 1 for struct form
+pub const I_VARIANT: int = 95
+pub const I_TRAIT: int = 96
+# A: type, B: functions, C: trait name node, E: type parameters
+pub const I_IMPL: int = 97
+pub const I_CONST: int = 98
+# C: 1 when `mut`
+pub const I_STATIC: int = 99
+pub const I_ALIAS: int = 100
+# S: module path, B: names, C: 1 when the last segment may be a name
+pub const I_USE: int = 101
+pub const I_EXTERN: int = 102
+pub const I_TPARAM: int = 103
+pub const I_TEST: int = 104
+pub const I_NAME: int = 105
+
+pub const FL_PUB: int = 1
+pub const FL_UNSAFE: int = 2
+pub const FL_ASYNC: int = 4
+pub const FL_EXTERN: int = 8
+pub const FL_VARARG: int = 16
+pub const FL_INTERRUPT: int = 32
+
+pub fn node(kind: int, tok: int) -> int {
+    NK.push(kind)
+    NA.push(0)
+    NB.push(0)
+    NC.push(0)
+    ND.push(0)
+    NE.push(0)
+    NF.push(0)
+    NS.push("")
+    NT.push(tok)
+    NX.push(0)
+    return NK.len() - 1
+}
+
+pub fn node_s(kind: int, tok: int, s: text) -> int {
+    n = node(kind, tok)
+    NS[n] = s
+    return n
+}
+
+pub fn list_len(first: int) -> int {
+    mut c = 0
+    mut n = first
+    while n != 0 {
+        c = c + 1
+        n = NX[n]
+    }
+    return c
+}
+
+pub fn list_at(first: int, i: int) -> int {
+    mut n = first
+    mut k = i
+    while n != 0 && k > 0 {
+        n = NX[n]
+        k = k - 1
+    }
+    return n
+}
+
+pub fn ast_reset() {
+    for l in [NK, NA, NB, NC, ND, NE, NF, NT, NX] {
+        l.truncate(1)
+    }
+    NS.truncate(1)
+}

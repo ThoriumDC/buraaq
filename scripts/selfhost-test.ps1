@@ -4,8 +4,13 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $GuestSrc = Join-Path $Root "compiler-buraaq\src\main.bq"
 $Selftest = Join-Path $Root "compiler-buraaq\selftest\main.bq"
-$Rt = Join-Path $Root "stdlib\runtime\buraaq_rt.c"
-$Std = Join-Path $Root "stdlib\runtime\buraaq_std.c"
+$RtDir = Join-Path $Root "stdlib\runtime"
+$Rts = @(
+    "bq_core.c", "buraaq_rt.c", "buraaq_std.c", "buraaq_board.c", "buraaq_grid.c",
+    "buraaq_hold.c", "buraaq_stream.c", "buraaq_gfx.c", "buraaq_lumen.c",
+    "buraaq_ai.c", "buraaq_flowdesk.c", "buraaq_server.c"
+) | ForEach-Object { Join-Path $RtDir $_ }
+$env:BURAAQ_SYSROOT = Join-Path $Root "stdlib"
 $Want = "413489"
 
 function Find-Clang {
@@ -20,6 +25,7 @@ function Find-Clang {
 }
 
 function Dedupe-LlDeclares([string]$path) {
+    if (-not (Test-Path $path)) { throw "missing LLVM IR $path" }
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($line in [System.IO.File]::ReadLines($path)) {
@@ -33,13 +39,17 @@ function Dedupe-LlDeclares([string]$path) {
 
 function Link-Guest($ir, $exe) {
     if ($ir -like "*.ll") { Dedupe-LlDeclares $ir }
-    $libs = @("-lwininet", "-ladvapi32", "-lws2_32")
+    $libs = @(
+        "-D_CRT_SECURE_NO_WARNINGS",
+        "-lwininet", "-ladvapi32", "-lws2_32", "-lgdi32", "-luser32", "-lwinmm",
+        "-lole32", "-loleaut32", "-Wl,/STACK:16777216"
+    )
     $lld = @()
     $clangDir = Split-Path $Clang
     $lldLink = Join-Path $clangDir "lld-link.exe"
     if (-not (Test-Path $lldLink)) { $lldLink = "C:\Program Files\LLVM\bin\lld-link.exe" }
     if (Test-Path $lldLink) { $lld = @("-fuse-ld=lld") }
-    & $Clang -Wno-override-module -Wno-deprecated-declarations -O0 @lld -o $exe $ir $Rt $Std @libs
+    & $Clang -Wno-override-module -Wno-deprecated-declarations -O0 @lld -o $exe $ir @Rts @libs
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "clang link of $exe failed" }
 }
 
@@ -61,7 +71,7 @@ function Find-Stage0 {
         if (Test-Path $c) {
             $v = Probe-Version $c
             if ($v -match "sysroot: MISSING") { continue }
-            if ($v -match "self-hosted") { return $c }
+            if ($v -match "buraaq 1\.0\.0 self-hosted") { return $c }
         }
     }
     $ir = Join-Path $Root "compiler-buraaq\boot\stage0.ll"
@@ -103,7 +113,11 @@ function Assert-Selftest($exe, $label) {
     if (Test-Path $outFile) { $printed = Get-Content -Raw $outFile -ErrorAction SilentlyContinue }
     $err = ""
     if (Test-Path $errFile) { $err = Get-Content -Raw $errFile -ErrorAction SilentlyContinue }
-    if ($code -ne 0) { throw "$label test failed code=$code err=$err out=$printed" }
+    if ($code -ne 0) {
+        $flatErr = (($err | Out-String) -replace '\s+', ' ').Trim()
+        $flatOut = (($printed | Out-String) -replace '\s+', ' ').Trim()
+        throw "$label test failed code=$code err=$flatErr out=$flatOut"
+    }
     $got = ($printed | ForEach-Object { $_.Trim() })
     if ($got -ne $Want) { throw "$label stdout want $Want got '$got'" }
     Write-Host "PASS $label selftest -> $Want"
@@ -119,9 +133,12 @@ $Ir = Join-Path $Work "guest.ll"
 $Err = Join-Path $Work "guest.err"
 $Product = Join-Path $Work "product.exe"
 
-$code = Invoke-Native $Stage0 @("llvm", $GuestSrc) $Ir $Err
-if ($code -ne 0) {
-    throw "stage0 llvm of the guest failed: $(Get-Content -Raw $Err -ErrorAction SilentlyContinue)"
+$GuestOut = Join-Path $Work "guest.out"
+$code = Invoke-Native $Stage0 @("build", $GuestSrc, "--emit-ir", "-o", $Ir) $GuestOut $Err
+if ($code -ne 0 -or -not (Test-Path $Ir)) {
+    $flatErr = (((Get-Content -Raw $Err -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    $flatOut = (((Get-Content -Raw $GuestOut -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    throw "stage0 llvm of the guest failed code=$code err=$flatErr out=$flatOut"
 }
 Link-Guest $Ir $Product
 
@@ -130,9 +147,12 @@ Assert-Selftest $Product "product"
 $Ir2 = Join-Path $Work "guest2.ll"
 $Err2 = Join-Path $Work "guest2.err"
 $Stage1 = Join-Path $Work "stage1.exe"
-$code = Invoke-Native $Product @("llvm", $GuestSrc) $Ir2 $Err2
-if ($code -ne 0) {
-    throw "product llvm of the guest failed: $(Get-Content -Raw $Err2 -ErrorAction SilentlyContinue)"
+$GuestOut2 = Join-Path $Work "guest2.out"
+$code = Invoke-Native $Product @("build", $GuestSrc, "--emit-ir", "-o", $Ir2) $GuestOut2 $Err2
+if ($code -ne 0 -or -not (Test-Path $Ir2)) {
+    $flatErr = (((Get-Content -Raw $Err2 -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    $flatOut = (((Get-Content -Raw $GuestOut2 -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    throw "product llvm of the guest failed code=$code err=$flatErr out=$flatOut"
 }
 Link-Guest $Ir2 $Stage1
 Assert-Selftest $Stage1 "stage1"

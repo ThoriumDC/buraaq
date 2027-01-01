@@ -1,0 +1,12 @@
+use std.chip.{start, name, led, mode, write, read, toggle}
+use std.io.println
+
+fn main() {
+    start()
+    pin = led()
+    mode(pin, 1)
+    write(pin, 1)
+    println("{name()} led {pin} level {read(pin)}")
+    toggle(pin)
+    println("after toggle {read(pin)}")
+}

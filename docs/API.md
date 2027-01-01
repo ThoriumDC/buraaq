@@ -23,11 +23,12 @@ Ownership: move by default, `ref` / `ref mut`, GFA (E0302 / E0312).
 | `buraaq` / `repl` / `shell` | Interactive shell (clang per line) |
 | `buraaq -e SNIPPET` | Compile and run a one-liner |
 | `buraaq script FILE.bq` | Compile and run a `.bq` file |
-| `buraaq --version` | `buraaq 1.0.0 (self-hosted)` |
+| `buraaq --version` | `buraaq 1.0.0 self-hosted` |
 | `buraaq -C DIR <cmd>` | Run the command with that project directory |
 | `buraaq pack` / `launch` / `ship` / `dock` | Hashed `.bur` bundle; live dock accept on `:7422` |
 | `buraaq fetch` / `add` / `index` | Registry client + in-tree `packages/index.json` |
-| `buraaq fmt` / `lsp` / `debug` | Format a file; LSP stdio; clang `-O0 -g` + pretty-printers |
+| `buraaq fmt` / `lsp` | Format a file; LSP stdio |
+| `buraaq chips` / `--chip NAME` | List chip packs; link the host emulator. `flash` does not program a board |
 
 Install: `install.ps1` / `install.sh`.
 
@@ -48,7 +49,7 @@ Install: `install.ps1` / `install.sh`.
 | `std.keel` | `page`, `api`, `store`, `key`, `origin`, `call`, `run` — TLS APIs. `std.service` is the old name. [STACK.md](STACK.md) |
 | `std.lumen` | `app`, `heading`, `note`, `field`, `button`, `bind`, `show` — native HD UI. [LUMEN.md](LUMEN.md) |
 | `std.flowdesk` | `desk`, `show` — borderless Windows shell + Vein (UI Automation text) |
-| `std.http` | `get` — `file://` all hosts; `https://` via WinINet (Windows) or OpenSSL when linked |
+| `std.http` | `get`, `post` — POST sends the body; `https://` via WinINet (Windows) or OpenSSL when Linux `build` finds the headers |
 | `std.db` | `connect`, `connected`, `exec`, `quote`, `disconnect` |
 | `std.json` | `parse`, `stringify`, `Value.field` / `item` / `as_int` / `as_text` / `kind` / `count` |
 | `std.crypto` | `sha256` — real SHA-256 hex |

@@ -5,6 +5,7 @@ module std.http
 
 extern c {
     fn buraaq_http_get_body(url: c.text) -> c.text
+    fn buraaq_http_post_body(url: c.text, body: c.text) -> c.text
 }
 
 pub struct Response {
@@ -18,5 +19,6 @@ pub fn get(url: text) -> Response {
 }
 
 pub fn post(url: text, body: text) -> Response {
-    get(url)
+    raw = unsafe { buraaq_http_post_body(url.to_c(), body.to_c()) }
+    Response { status: 200, body: raw }
 }

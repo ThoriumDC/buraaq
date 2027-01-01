@@ -2,8 +2,22 @@
 # Prove the product CLI.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RT="$ROOT/stdlib/runtime/buraaq_rt.c"
-STD="$ROOT/stdlib/runtime/buraaq_std.c"
+RTDIR="$ROOT/stdlib/runtime"
+RTS=(
+  "$RTDIR/bq_core.c"
+  "$RTDIR/buraaq_rt.c"
+  "$RTDIR/buraaq_std.c"
+  "$RTDIR/buraaq_board.c"
+  "$RTDIR/buraaq_grid.c"
+  "$RTDIR/buraaq_hold.c"
+  "$RTDIR/buraaq_stream.c"
+  "$RTDIR/buraaq_gfx.c"
+  "$RTDIR/buraaq_lumen.c"
+  "$RTDIR/buraaq_ai.c"
+  "$RTDIR/buraaq_flowdesk.c"
+  "$RTDIR/buraaq_server.c"
+)
+export BURAAQ_SYSROOT="$ROOT/stdlib"
 GOLDEN="$ROOT/compiler-buraaq/golden/sample.bq"
 SELFTEST="$ROOT/compiler-buraaq/selftest/main.bq"
 
@@ -41,7 +55,7 @@ link_guest() {
     extra+=(-fuse-ld=lld)
   fi
   "$clang_bin" -Wno-override-module -Wno-deprecated-declarations -O0 \
-    "${extra[@]}" -DBURAAQ_OPENSSL -o "$exe" "$ir" "$RT" "$STD" -lpthread -lm -lssl -lcrypto
+    "${extra[@]}" -DBURAAQ_OPENSSL -o "$exe" "$ir" "${RTS[@]}" -lpthread -lm -lssl -lcrypto
   chmod +x "$exe"
 }
 
@@ -56,7 +70,7 @@ find_compiler() {
     if [ -x "$c" ]; then
       ver="$("$c" --version 2>/dev/null || true)"
       if echo "$ver" | grep -q "sysroot: MISSING"; then continue; fi
-      if echo "$ver" | grep -q "self-hosted"; then
+      if echo "$ver" | grep -q "buraaq 1.0.0 self-hosted"; then
         echo "$c"
         return 0
       fi
@@ -96,14 +110,17 @@ plant_sysroot() {
   if [ -d "$ROOT/stdlib/src" ]; then
     cp -R "$ROOT/stdlib/src" "$here/sysroot/src"
   fi
+  if [ -d "$ROOT/stdlib/chips" ]; then
+    cp -R "$ROOT/stdlib/chips" "$here/sysroot/chips"
+  fi
 }
 
 hide_rustc
 bq="$(find_compiler)"
 plant_sysroot "$bq"
 ver="$("$bq" --version 2>/dev/null || true)"
-if ! echo "$ver" | grep -q "self-hosted"; then
-  echo "compiler --version must contain self-hosted, got '$ver'" >&2
+if ! echo "$ver" | grep -q "buraaq 1.0.0 self-hosted"; then
+  echo "compiler --version must contain buraaq 1.0.0 self-hosted, got '$ver'" >&2
   exit 1
 fi
 echo "PASS version self-hosted"

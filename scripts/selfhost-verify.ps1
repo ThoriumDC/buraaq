@@ -2,8 +2,13 @@
 # Seed is a previous guest binary or clang-linked boot/stage0.ll.
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$Rt = Join-Path $Root "stdlib\runtime\buraaq_rt.c"
-$Std = Join-Path $Root "stdlib\runtime\buraaq_std.c"
+$RtDir = Join-Path $Root "stdlib\runtime"
+$Rts = @(
+    "bq_core.c", "buraaq_rt.c", "buraaq_std.c", "buraaq_board.c", "buraaq_grid.c",
+    "buraaq_hold.c", "buraaq_stream.c", "buraaq_gfx.c", "buraaq_lumen.c",
+    "buraaq_ai.c", "buraaq_flowdesk.c", "buraaq_server.c"
+) | ForEach-Object { Join-Path $RtDir $_ }
+$env:BURAAQ_SYSROOT = Join-Path $Root "stdlib"
 $Golden = Join-Path $Root "compiler-buraaq\golden\sample.bq"
 $Selftest = Join-Path $Root "compiler-buraaq\selftest\main.bq"
 
@@ -19,6 +24,7 @@ function Find-Clang {
 }
 
 function Dedupe-LlDeclares([string]$path) {
+    if (-not (Test-Path $path)) { throw "missing LLVM IR $path" }
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($line in [System.IO.File]::ReadLines($path)) {
@@ -32,13 +38,17 @@ function Dedupe-LlDeclares([string]$path) {
 
 function Link-Guest($ir, $exe) {
     if ($ir -like "*.ll") { Dedupe-LlDeclares $ir }
-    $libs = @("-lwininet", "-ladvapi32", "-lws2_32")
+    $libs = @(
+        "-D_CRT_SECURE_NO_WARNINGS",
+        "-lwininet", "-ladvapi32", "-lws2_32", "-lgdi32", "-luser32", "-lwinmm",
+        "-lole32", "-loleaut32", "-Wl,/STACK:16777216"
+    )
     $lld = @()
     $clangDir = Split-Path $Clang
     $lldLink = Join-Path $clangDir "lld-link.exe"
     if (-not (Test-Path $lldLink)) { $lldLink = "C:\Program Files\LLVM\bin\lld-link.exe" }
     if (Test-Path $lldLink) { $lld = @("-fuse-ld=lld") }
-    & $Clang -Wno-override-module -Wno-deprecated-declarations -O0 @lld -o $exe $ir $Rt $Std @libs
+    & $Clang -Wno-override-module -Wno-deprecated-declarations -O0 @lld -o $exe $ir @Rts @libs
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "clang link of $exe failed" }
 }
 
@@ -80,7 +90,7 @@ function Find-Compiler {
         if (Test-Path $c) {
             $v = Probe-Version $c
             if ($v -match "sysroot: MISSING") { continue }
-            if ($v -match "self-hosted") { return $c }
+            if ($v -match "buraaq 1\.0\.0 self-hosted") { return $c }
         }
     }
     $ir = Join-Path $Root "compiler-buraaq\boot\stage0.ll"
@@ -94,7 +104,7 @@ function Find-Compiler {
 
 function Plant-Sysroot($exe) {
     $here = Split-Path $exe
-    $rt = Join-Path $here "sysroot\runtime\buraaq_rt.c"
+    $rt = Join-Path $here "sysroot\runtime\bq_core.c"
     if (Test-Path $rt) { return }
     $sys = Join-Path $here "sysroot"
     New-Item -ItemType Directory -Force -Path $sys | Out-Null
@@ -106,6 +116,12 @@ function Plant-Sysroot($exe) {
         $srcOut = Join-Path $sys "src"
         if (Test-Path $srcOut) { Remove-Item -Recurse -Force $srcOut }
         Copy-Item -Recurse -Force $srcIn $srcOut
+    }
+    $chipsIn = Join-Path $Root "stdlib\chips"
+    if (Test-Path $chipsIn) {
+        $chipsOut = Join-Path $sys "chips"
+        if (Test-Path $chipsOut) { Remove-Item -Recurse -Force $chipsOut }
+        Copy-Item -Recurse -Force $chipsIn $chipsOut
     }
 }
 
@@ -127,8 +143,8 @@ $verErr = Join-Path $Work "ver.err"
 $code = Invoke-Native $Bq @("--version") $verFile $verErr
 $ver = ""
 if (Test-Path $verFile) { $ver = Get-Content -Raw $verFile -ErrorAction SilentlyContinue }
-if ($code -ne 0 -or $ver -notmatch "self-hosted") {
-    throw "compiler --version must contain self-hosted, got '$ver'"
+if ($code -ne 0 -or $ver -notmatch "buraaq 1\.0\.0 self-hosted") {
+    throw "compiler --version must contain buraaq 1.0.0 self-hosted, got '$ver'"
 }
 Write-Host "PASS version self-hosted"
 
@@ -147,7 +163,7 @@ $gErr = Join-Path $Work "golden.err"
 $code = Invoke-Native $Bq @("run", $Golden) $gOut $gErr
 $printed = ""
 if (Test-Path $gOut) { $printed = Get-Content -Raw $gOut -ErrorAction SilentlyContinue }
-if ($code -ne 0) { throw "golden run failed: $(Get-Content -Raw $gErr -ErrorAction SilentlyContinue)" }
+if ($code -ne 0) { throw ("golden run failed: " + (((Get-Content -Raw $gErr -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()) }
 Assert-Printed $printed "5" "golden/sample.bq"
 
 $stOut = Join-Path $Work "selftest.exe"
@@ -157,7 +173,7 @@ $sErr = Join-Path $Work "selftest.err"
 $code = Invoke-Native $Bq @("test", $Selftest) $sOut $sErr
 $printed = ""
 if (Test-Path $sOut) { $printed = Get-Content -Raw $sOut -ErrorAction SilentlyContinue }
-if ($code -ne 0) { throw "selftest failed: $(Get-Content -Raw $sErr -ErrorAction SilentlyContinue)" }
+if ($code -ne 0) { throw ("selftest failed: " + (((Get-Content -Raw $sErr -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()) }
 Assert-Printed $printed "413489" "selftest"
 
 $proj = Join-Path $Work "hello"
@@ -174,7 +190,11 @@ $env:BURAAQ_RUN_OUT = $helloOut
 $hOut = Join-Path $Work "hello.out"
 $hErr = Join-Path $Work "hello.err"
 $code = Invoke-Native $Bq @("-C", $proj, "run") $hOut $hErr
-if ($code -ne 0) { throw "project run failed: $(Get-Content -Raw $hErr -ErrorAction SilentlyContinue) $(Get-Content -Raw $hOut -ErrorAction SilentlyContinue)" }
+if ($code -ne 0) {
+    $flatErr = (((Get-Content -Raw $hErr -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    $flatOut = (((Get-Content -Raw $hOut -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    throw "project run failed code=$code err=$flatErr out=$flatOut"
+}
 Write-Host "PASS new --cli then run"
 
 $stress = @(

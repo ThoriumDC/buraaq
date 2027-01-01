@@ -54,7 +54,11 @@ jobs:
           echo "tiny c ok"
           clang -Wno-override-module -Wno-deprecated-declarations -O0 \
             -o /tmp/bq-stage0 compiler-buraaq/boot/stage0.ll \
-            stdlib/runtime/buraaq_rt.c stdlib/runtime/buraaq_std.c -lpthread -lm
+            stdlib/runtime/bq_core.c stdlib/runtime/buraaq_rt.c stdlib/runtime/buraaq_std.c \
+            stdlib/runtime/buraaq_board.c stdlib/runtime/buraaq_grid.c stdlib/runtime/buraaq_hold.c \
+            stdlib/runtime/buraaq_stream.c stdlib/runtime/buraaq_gfx.c stdlib/runtime/buraaq_lumen.c \
+            stdlib/runtime/buraaq_ai.c stdlib/runtime/buraaq_flowdesk.c stdlib/runtime/buraaq_server.c \
+            -lpthread -lm
           echo "stage0 link ok"
           /tmp/bq-stage0 --version
           echo "stage0 run ok"
@@ -72,28 +76,34 @@ jobs:
           & $clang -o $exe $c
           if ($LASTEXITCODE -ne 0) { throw "tiny c link failed $LASTEXITCODE" }
           Write-Host "tiny c ok"
+          $core = Join-Path $env:TEMP "bq-core-probe.exe"
+          & $clang -c -D_CRT_SECURE_NO_WARNINGS -o "$core.obj" stdlib/runtime/bq_core.c
+          if ($LASTEXITCODE -ne 0) { throw "bq_core.c compile failed $LASTEXITCODE" }
+          Write-Host "bq_core ok"
       - name: Self-host tests
         if: runner.os == 'Windows'
-        shell: powershell
+        shell: pwsh
         run: |
           $out = Join-Path $env:TEMP "bq-selfhost-test.log"
           & powershell -File scripts/selfhost-test.ps1 *>&1 | Tee-Object -FilePath $out
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $tail = (Get-Content -Raw $out -ErrorAction SilentlyContinue)
+            if ($tail) { $tail = ($tail -replace '\s+', ' ').Trim() }
             if ($tail.Length -gt 1500) { $tail = $tail.Substring($tail.Length - 1500) }
             Write-Host "::error::selfhost-test.ps1 exit $code $tail"
             exit $code
           }
       - name: Product verify
         if: runner.os == 'Windows'
-        shell: powershell
+        shell: pwsh
         run: |
           $out = Join-Path $env:TEMP "bq-selfhost-verify.log"
           & powershell -File scripts/selfhost-verify.ps1 *>&1 | Tee-Object -FilePath $out
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $tail = (Get-Content -Raw $out -ErrorAction SilentlyContinue)
+            if ($tail) { $tail = ($tail -replace '\s+', ' ').Trim() }
             if ($tail.Length -gt 1500) { $tail = $tail.Substring($tail.Length - 1500) }
             Write-Host "::error::selfhost-verify.ps1 exit $code $tail"
             exit $code

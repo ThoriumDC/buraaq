@@ -13,7 +13,7 @@ Buraaq 1.0 is the language you install and ship. What remains is hardening and e
 | Item | Why |
 |------|-----|
 | Hosted index at packages.buraaq.dev | In-tree `packages/index.json` is fetchable; guest `add` / `index` already serve and resolve it |
-| POSIX HTTPS with OpenSSL by default | Guest `build_auto` already passes `-lssl -lcrypto`; Windows WinINet already works |
+| POSIX HTTPS with OpenSSL by default | The rebuilt `build` links `-lssl -lcrypto` when OpenSSL headers are installed; Windows WinINet already works |
 | Channels cancellation | Send/recv and spawn are real OS primitives; no cancel yet |
 
 ## Not the product

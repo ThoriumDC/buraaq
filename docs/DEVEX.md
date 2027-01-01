@@ -45,13 +45,13 @@ The installed compiler (`dist/buraaq`) is self-hosted:
 | `buraaq build [FILE.bq [OUT]]` | Compile to a native binary |
 | `buraaq test [FILE.bq]` | Run selftest or a file |
 | `buraaq doctor` | Clang, runtime, scripting line |
-| `buraaq --version` | `buraaq 1.0.0 (self-hosted)` |
+| `buraaq --version` | `buraaq 1.0.0 self-hosted` |
 | `buraaq -C DIR <cmd>` | Run the command in that directory |
 | `buraaq fmt FILE.bq` | Format a file |
 | `buraaq lsp` / `lsp-server` | Language server on stdio |
 | `buraaq pack` / `launch` / `ship` / `dock` | Hashed `.bur`; live dock on `:7422` |
 | `buraaq fetch` / `add` / `index` | In-tree `packages/index.json` or `BURAAQ_REGISTRY` |
-| `buraaq debug [FILE.bq]` | clang `-O0 -g` + pretty-printer hints |
+| `buraaq chips` / `--chip NAME` | Host emulator for a named pack. `flash` does not program a board |
 
 Legacy single-file mode still works: `buraaq build app.bq`.
 

@@ -18,7 +18,7 @@ Do not print `BURAAQ 1.0 RELEASE GATES: PASS` until A–J all pass, including a 
 - Ship `.bur` / Dock `:7422` / Land kits (`aws`, `azure`, `gcp`, `hetzner`, `bare`)
 - Compiler frontend in Buraaq: lexer, parser, names, MIR, LLVM text (M3–M10)
 - Install copies packaged `dist/buraaq` + clang sidecar
-- Self-hosted CLI: shell / `-e` / `script` / `run` / `build` / `test` / `doctor` / `fmt` / `lsp` / `pack` / `ship` / `dock` / `fetch` / `add` / `index` / `debug`
+- Self-hosted CLI: shell / `-e` / `script` / `run` / `build` / `test` / `doctor` / `fmt` / `lsp` / `pack` / `ship` / `dock` / `fetch` / `add` / `index` / `chips`
 - Guest generics emit int, text, float, and per-call-site struct copies (`min` / `min__text` / `min__float` / `min__Pair`); `a.lt(b)` is icmp / `buraaq_text_lt` / fcmp / `Type_lt`
 - Dock is a live accept loop on `:7422` (`GET /v1/health`, `PUT /v1/apps/:name`); pack / launch / ship PUT are real
 - Public package index is in-tree `packages/index.json` (`{"hello":"0.1.0"}`); `buraaq add hello` reads it, `buraaq index` serves it on `:7423`. Hosted `packages.buraaq.dev` is not required
@@ -56,14 +56,15 @@ Orbit rewrites wrapping `sum = sum * 3 + i` to affine matrix doubling (O(log n) 
 
 ## Self-host (honest)
 
-The **compiler** is written in Buraaq. A clone with clang links `compiler-buraaq/boot/stage0.ll` and rebuilds, packs, tests, and CI-proves it. The C runtime lives in `stdlib/runtime/`. Proof: [BOOTSTRAP.md](BOOTSTRAP.md#prove-the-chain).
+The **compiler** is written in Buraaq. A clone with clang links `compiler-buraaq/boot/stage0.ll` together with `stdlib/runtime/bq_core.c` and the other runtime sources, then rebuilds the compiler. Stage1 and stage2 IR of that compiler match. Heap text, lists, and maps are reference-counted when they are stored, but a local is not released when its scope ends. Chip packs currently run on the host emulator described in [CHIPS.md](CHIPS.md); they do not flash a board. Proof: [BOOTSTRAP.md](BOOTSTRAP.md#prove-the-chain).
+
+The rebuilt CLI runs `build`, `run`, `check`, `test`, `new`, `doctor`, `chips`, `fmt`, `lsp`, `script`, `-e`, a line shell, `add`, `fetch`, `index`, `pack`, `launch`, `ship`, and `dock`. `--strict` stops on integer overflow. Without `--strict`, integer overflow wraps. A decimal literal that does not fit in `i32` is an `i64`. On Linux, `build` links OpenSSL when the headers are installed, and `https://` then works. `std.http.post` sends the request body.
 
 ## Still hardening
 
 - Gate D 7-day fuzz elapsed time (deferred from the public 1.0.0 tag)
 - Hosted index at packages.buraaq.dev (in-tree `packages/` already resolves)
-- POSIX HTTPS with OpenSSL as the default path (WinINet already works; guest `build_auto` already passes `-lssl -lcrypto`)
-- Channel cancel (send/recv and spawn are real OS primitives)
+- Heap locals are not freed at scope exit
 - Generic constraints past the four copies; tagged `Result`
 - Guest `land` / `up` / `ship --status` / `ship --stop` / `dock --bind` are thinner than [SHIP.md](SHIP.md) (pack, launch, `ship HOST`, `dock` / `dock --public` are the guest path)
 

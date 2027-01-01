@@ -38,6 +38,15 @@ pub fn read_line() -> text {
     }
 }
 
+pub enum IOError {
+    Failed,
+}
+
+# Read one line. Async callers use the same call; the read runs inline.
+pub fn async_io_read_line() -> text {
+    read_line()
+}
+
 pub fn print_int(n: int) {
     unsafe {
         buraaq_print_i32_ln(n)

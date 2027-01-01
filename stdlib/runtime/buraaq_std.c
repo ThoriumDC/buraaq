@@ -32,12 +32,19 @@
 #endif
 #endif
 
+void bq_share(void *p, int32_t kind);
+
+static char *share_text(char *p) {
+    if (p) bq_share(p, 1);
+    return p;
+}
+
 static char *dup_str(const char *s) {
     if (!s) return NULL;
     size_t n = strlen(s) + 1;
     char *p = (char *)malloc(n);
     if (p) memcpy(p, s, n);
-    return p;
+    return share_text(p);
 }
 
 char *buraaq_read_line(void);
@@ -58,7 +65,7 @@ char *buraaq_file_read(const char *path) {
     size_t n = fread(buf, 1, (size_t)sz, f);
     fclose(f);
     buf[n] = '\0';
-    return buf;
+    return share_text(buf);
 }
 
 int buraaq_file_write(const char *path, const char *contents) {
@@ -137,7 +144,7 @@ char *buraaq_text_concat(const char *a, const char *b) {
     if (!out) return NULL;
     memcpy(out, a, la);
     memcpy(out + la, b, lb + 1);
-    return out;
+    return share_text(out);
 }
 
 int32_t buraaq_text_len(const char *s) { return (int32_t)buraaq_length_of(s); }
@@ -173,7 +180,7 @@ char *buraaq_text_slice(const char *s, int32_t start, int32_t end) {
     if (!out) return NULL;
     memcpy(out, s + start, len);
     out[len] = '\0';
-    return out;
+    return share_text(out);
 }
 
 int32_t buraaq_keepalive_i32(int32_t v) {
@@ -309,7 +316,7 @@ static char *dup_range(const char *start, const char *end) {
     if (!out) return NULL;
     memcpy(out, start, n);
     out[n] = '\0';
-    return out;
+    return share_text(out);
 }
 
 char *buraaq_json_parse_string_field(const char *json, const char *key) {
@@ -756,7 +763,7 @@ char *buraaq_json_stringify(const void *vp) {
     size_t len = 0, cap = 0;
     bqj_write((const BqJson *)vp, &buf, &len, &cap);
     if (!buf) return dup_str("null");
-    return buf;
+    return share_text(buf);
 }
 
 void *buraaq_json_get(const void *vp, const char *key) {
@@ -872,7 +879,7 @@ static char *http_get_wininet(const char *url) {
     buf[len] = '\0';
     InternetCloseHandle(req);
     InternetCloseHandle(ses);
-    return buf;
+    return share_text(buf);
 }
 #else
 static char *http_strip_headers(char *buf) {
@@ -884,7 +891,7 @@ static char *http_strip_headers(char *buf) {
         bq_free(buf);
         return out;
     }
-    return buf;
+    return share_text(buf);
 }
 
 #ifdef BURAAQ_OPENSSL
@@ -1079,6 +1086,169 @@ char *buraaq_http_get_body(const char *url) {
     return dup_str("{\"status\":0,\"body\":\"http get failed\"}");
 }
 
+char *buraaq_http_post_body(const char *url, const char *body) {
+    if (!url) return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    if (!body) body = "";
+#ifdef _WIN32
+    /* WinINet POST through the same stack as GET, with an explicit verb. */
+    HINTERNET ses = InternetOpenA("buraaq/1.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    if (!ses) return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    URL_COMPONENTSA uc;
+    memset(&uc, 0, sizeof uc);
+    uc.dwStructSize = sizeof uc;
+    char host[256];
+    char path[1024];
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = sizeof host;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = sizeof path;
+    if (!InternetCrackUrlA(url, 0, 0, &uc)) {
+        InternetCloseHandle(ses);
+        return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    }
+    int https = uc.nScheme == INTERNET_SCHEME_HTTPS;
+    HINTERNET conn = InternetConnectA(ses, host, uc.nPort, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (!conn) {
+        InternetCloseHandle(ses);
+        return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    }
+    DWORD flags = INTERNET_FLAG_NO_UI | INTERNET_FLAG_RELOAD | (https ? INTERNET_FLAG_SECURE : 0);
+    HINTERNET req = HttpOpenRequestA(conn, "POST", path, NULL, NULL, NULL, flags, 0);
+    if (!req) {
+        InternetCloseHandle(conn);
+        InternetCloseHandle(ses);
+        return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    }
+    const char *hdr = "Content-Type: text/plain\r\n";
+    BOOL sent = HttpSendRequestA(req, hdr, (DWORD)strlen(hdr), (LPVOID)body, (DWORD)strlen(body));
+    if (!sent) {
+        InternetCloseHandle(req);
+        InternetCloseHandle(conn);
+        InternetCloseHandle(ses);
+        return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    }
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        InternetCloseHandle(req);
+        InternetCloseHandle(conn);
+        InternetCloseHandle(ses);
+        return NULL;
+    }
+    DWORD n = 0;
+    while (InternetReadFile(req, buf + len, (DWORD)(cap - len - 1), &n) && n > 0) {
+        len += n;
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char *nb = (char *)bq_realloc(buf, cap);
+            if (!nb) {
+                bq_free(buf);
+                InternetCloseHandle(req);
+                InternetCloseHandle(conn);
+                InternetCloseHandle(ses);
+                return NULL;
+            }
+            buf = nb;
+        }
+    }
+    buf[len] = 0;
+    InternetCloseHandle(req);
+    InternetCloseHandle(conn);
+    InternetCloseHandle(ses);
+    return share_text(buf);
+#else
+    const char *p = url;
+    int https = 0;
+    if (strncmp(p, "https://", 8) == 0) {
+        https = 1;
+        p += 8;
+    } else if (strncmp(p, "http://", 7) == 0) {
+        p += 7;
+    } else {
+        return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    }
+    char host[256];
+    int port = https ? 443 : 80;
+    const char *path = strchr(p, '/');
+    size_t host_len = path ? (size_t)(path - p) : strlen(p);
+    const char *colon = memchr(p, ':', host_len);
+    if (colon) {
+        host_len = (size_t)(colon - p);
+        port = atoi(colon + 1);
+    }
+    if (host_len >= sizeof(host)) return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    memcpy(host, p, host_len);
+    host[host_len] = 0;
+    if (!path) path = "/";
+#ifndef BURAAQ_OPENSSL
+    if (https) return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+#endif
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    char port_s[16];
+    snprintf(port_s, sizeof port_s, "%d", port);
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, port_s, &hints, &res) != 0 || !res) return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0 || connect(fd, res->ai_addr, (socklen_t)res->ai_addrlen) != 0) {
+        if (fd >= 0) close(fd);
+        freeaddrinfo(res);
+        return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    }
+    freeaddrinfo(res);
+    size_t blen = strlen(body);
+    size_t req_cap = strlen(path) + strlen(host) + blen + 160;
+    char *req = (char *)malloc(req_cap);
+    if (!req) {
+        close(fd);
+        return NULL;
+    }
+    snprintf(req, req_cap, "POST %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: buraaq/1.0\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\n\r\n%s", path, host, blen, body);
+#ifdef BURAAQ_OPENSSL
+    if (https) {
+        char *tls = http_tls_exchange(fd, host, req);
+        free(req);
+        if (tls) return tls;
+        return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    }
+#endif
+    if (send(fd, req, strlen(req), 0) < 0) {
+        free(req);
+        close(fd);
+        return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+    }
+    free(req);
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    for (;;) {
+        ssize_t n = recv(fd, buf + len, cap - len - 1, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char *nb = (char *)bq_realloc(buf, cap);
+            if (!nb) {
+                bq_free(buf);
+                close(fd);
+                return NULL;
+            }
+            buf = nb;
+        }
+    }
+    close(fd);
+    buf[len] = 0;
+    char *out = http_strip_headers(buf);
+    if (out) return out;
+    return dup_str("{\"status\":0,\"body\":\"http post failed\"}");
+#endif
+}
+
 static uint32_t rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 
 char *buraaq_crypto_sha256_hex(const char *data) {
@@ -1132,7 +1302,7 @@ char *buraaq_crypto_sha256_hex(const char *data) {
     if (!out) return NULL;
     for (int i = 0; i < 8; i++) sprintf(out + i * 8, "%08x", h[i]);
     out[64] = '\0';
-    return out;
+    return share_text(out);
 }
 
 void *buraaq_mutex_new(void) {
@@ -1235,6 +1405,43 @@ typedef struct {
     size_t cap;
 } BqCmdLine;
 
+static int win_is_file(const char *path) {
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static int win_has_ext(const char *path) {
+    const char *slash = strrchr(path, '\\');
+    const char *base = slash ? slash + 1 : path;
+    return strchr(base, '.') != NULL;
+}
+
+/* CreateProcess treats '/' as a switch marker, and it does not append .exe
+   when the module name contains a directory. Clang writes name.exe for -o name. */
+static char *win_exec_path(const char *arg) {
+    size_t n = strlen(arg);
+    char *path = (char *)malloc(n + 5);
+    size_t i;
+    if (!path) return NULL;
+    for (i = 0; i < n; i++) path[i] = arg[i] == '/' ? '\\' : arg[i];
+    path[n] = '\0';
+    if (!win_has_ext(path)) {
+        char *exe = (char *)malloc(n + 5);
+        if (!exe) {
+            free(path);
+            return NULL;
+        }
+        memcpy(exe, path, n);
+        memcpy(exe + n, ".exe", 5);
+        if (win_is_file(exe) || (strchr(path, '\\') != NULL && !win_is_file(path))) {
+            free(path);
+            return exe;
+        }
+        free(exe);
+    }
+    return path;
+}
+
 static int cl_push(BqCmdLine *b, char c) {
     if (b->len + 2 > b->cap) {
         size_t ncap = b->cap ? b->cap * 2 : 256;
@@ -1296,13 +1503,18 @@ int32_t buraaq_process_run(int32_t h) {
 #ifdef _WIN32
     {
         BqCmdLine cl;
+        char *exe = win_exec_path(a->args[0]);
         memset(&cl, 0, sizeof(cl));
+        if (!exe) return -1;
         for (int i = 0; i < a->count; i++) {
+            const char *arg = i == 0 ? exe : a->args[i];
             if (i && !cl_push(&cl, ' ')) {
+                free(exe);
                 bq_free(cl.p);
                 return -1;
             }
-            if (!cl_quote(&cl, a->args[i])) {
+            if (!cl_quote(&cl, arg)) {
+                free(exe);
                 bq_free(cl.p);
                 return -1;
             }
@@ -1312,9 +1524,22 @@ int32_t buraaq_process_run(int32_t h) {
         memset(&si, 0, sizeof(si));
         memset(&pi, 0, sizeof(pi));
         si.cb = sizeof(si);
-        BOOL ok = CreateProcessA(NULL, cl.p, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        /* SearchPath appends .exe, so an extensionless file such as src\main is
+           reported missing. Name that file directly when it is the one on disk. */
+        char full[MAX_PATH];
+        const char *module = NULL;
+        if (!win_has_ext(exe) && win_is_file(exe)) {
+            DWORD n = GetFullPathNameA(exe, MAX_PATH, full, NULL);
+            if (n > 0 && n < MAX_PATH) module = full;
+        }
+        BOOL ok = CreateProcessA(module, cl.p, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        free(exe);
+        if (!ok) {
+            fprintf(stderr, "cannot start %s (%lu)\n", cl.p ? cl.p : "", (unsigned long)GetLastError());
+            bq_free(cl.p);
+            return -1;
+        }
         bq_free(cl.p);
-        if (!ok) return -1;
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 1;
         GetExitCodeProcess(pi.hProcess, &code);
@@ -1330,6 +1555,13 @@ int32_t buraaq_process_run(int32_t h) {
         pid_t pid = fork();
         if (pid < 0) return -1;
         if (pid == 0) {
+            /* execvp does not search the current directory. A freshly built
+               program is named without a slash, so run that file directly. */
+            if (argv[0] && !strchr(argv[0], '/') && access(argv[0], X_OK) == 0) {
+                char local[4096];
+                snprintf(local, sizeof local, "./%s", argv[0]);
+                execv(local, argv);
+            }
             execvp(argv[0], argv);
             _exit(127);
         }
@@ -1417,7 +1649,7 @@ char *buraaq_lsp_read(void) {
         got += n;
     }
     buf[got] = 0;
-    return buf;
+    return share_text(buf);
 }
 
 void buraaq_lsp_write(const char *json) {
@@ -1558,7 +1790,12 @@ int32_t buraaq_bur_launch(const char *bur_path) {
                 fclose(out);
             }
         }
-        if (strncmp(name, "bin/", 4) == 0) snprintf(exe, sizeof(exe), "%s", outp);
+        if (strncmp(name, "bin/", 4) == 0) {
+            snprintf(exe, sizeof(exe), "%s", outp);
+#ifndef _WIN32
+            chmod(outp, 0755);
+#endif
+        }
         free(data);
     }
     fclose(fp);

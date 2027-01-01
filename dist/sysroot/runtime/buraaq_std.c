@@ -740,6 +740,43 @@ typedef struct {
     size_t cap;
 } BqCmdLine;
 
+static int win_is_file(const char *path) {
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static int win_has_ext(const char *path) {
+    const char *slash = strrchr(path, '\\');
+    const char *base = slash ? slash + 1 : path;
+    return strchr(base, '.') != NULL;
+}
+
+/* CreateProcess treats '/' as a switch marker, and it does not append .exe
+   when the module name contains a directory. Clang writes name.exe for -o name. */
+static char *win_exec_path(const char *arg) {
+    size_t n = strlen(arg);
+    char *path = (char *)malloc(n + 5);
+    size_t i;
+    if (!path) return NULL;
+    for (i = 0; i < n; i++) path[i] = arg[i] == '/' ? '\\' : arg[i];
+    path[n] = '\0';
+    if (!win_has_ext(path)) {
+        char *exe = (char *)malloc(n + 5);
+        if (!exe) {
+            free(path);
+            return NULL;
+        }
+        memcpy(exe, path, n);
+        memcpy(exe + n, ".exe", 5);
+        if (win_is_file(exe) || (strchr(path, '\\') != NULL && !win_is_file(path))) {
+            free(path);
+            return exe;
+        }
+        free(exe);
+    }
+    return path;
+}
+
 static int cl_push(BqCmdLine *b, char c) {
     if (b->len + 2 > b->cap) {
         size_t ncap = b->cap ? b->cap * 2 : 256;
@@ -801,13 +838,18 @@ int32_t buraaq_process_run(int32_t h) {
 #ifdef _WIN32
     {
         BqCmdLine cl;
+        char *exe = win_exec_path(a->args[0]);
         memset(&cl, 0, sizeof(cl));
+        if (!exe) return -1;
         for (int i = 0; i < a->count; i++) {
+            const char *arg = i == 0 ? exe : a->args[i];
             if (i && !cl_push(&cl, ' ')) {
+                free(exe);
                 bq_free(cl.p);
                 return -1;
             }
-            if (!cl_quote(&cl, a->args[i])) {
+            if (!cl_quote(&cl, arg)) {
+                free(exe);
                 bq_free(cl.p);
                 return -1;
             }
@@ -817,9 +859,22 @@ int32_t buraaq_process_run(int32_t h) {
         memset(&si, 0, sizeof(si));
         memset(&pi, 0, sizeof(pi));
         si.cb = sizeof(si);
-        BOOL ok = CreateProcessA(NULL, cl.p, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        /* SearchPath appends .exe, so an extensionless file such as src\main is
+           reported missing. Name that file directly when it is the one on disk. */
+        char full[MAX_PATH];
+        const char *module = NULL;
+        if (!win_has_ext(exe) && win_is_file(exe)) {
+            DWORD n = GetFullPathNameA(exe, MAX_PATH, full, NULL);
+            if (n > 0 && n < MAX_PATH) module = full;
+        }
+        BOOL ok = CreateProcessA(module, cl.p, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        free(exe);
+        if (!ok) {
+            fprintf(stderr, "cannot start %s (%lu)\n", cl.p ? cl.p : "", (unsigned long)GetLastError());
+            bq_free(cl.p);
+            return -1;
+        }
         bq_free(cl.p);
-        if (!ok) return -1;
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 1;
         GetExitCodeProcess(pi.hProcess, &code);

@@ -17,20 +17,32 @@ foreach ($c in @(
     (Join-Path $Root "dist\buraaq.exe"),
     (Join-Path $Root "compiler-buraaq\target\debug\buraaq-compiler.exe")
 )) {
-    if (Test-Path $c) { $bq = $c; break }
+    if (-not (Test-Path $c)) { continue }
+    $verOut = Join-Path $env:TEMP "bq-fixpoint-ver.out"
+    $verErr = Join-Path $env:TEMP "bq-fixpoint-ver.err"
+    cmd /c "`"$c`" --version > `"$verOut`" 2> `"$verErr`""
+    $ver = ""
+    if (Test-Path $verOut) { $ver = Get-Content -Raw $verOut -ErrorAction SilentlyContinue }
+    if ($ver -match "buraaq 1\.0\.0 self-hosted") { $bq = $c; break }
 }
-if (-not $bq) { throw "bootstrap-fixpoint needs dist\buraaq.exe or a guest binary. Run scripts/pack-dist.ps1 first." }
+if (-not $bq) { throw "bootstrap-fixpoint needs a compiler whose --version is buraaq 1.0.0 self-hosted. Run scripts/pack-dist.ps1 first." }
 $clang = @(
     "$env:LOCALAPPDATA\buraaq\llvm\bin\clang.exe",
     "C:\Program Files\LLVM\bin\clang.exe"
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $clang) { $clang = "clang" }
 
-$libs = @("-lwininet", "-ladvapi32", "-lws2_32")
-$rts = @(
-    (Join-Path $Root "stdlib\runtime\buraaq_rt.c"),
-    (Join-Path $Root "stdlib\runtime\buraaq_std.c")
+$libs = @(
+    "-D_CRT_SECURE_NO_WARNINGS",
+    "-lwininet", "-ladvapi32", "-lws2_32", "-lgdi32", "-luser32", "-lwinmm",
+    "-lole32", "-loleaut32", "-Wl,/STACK:16777216"
 )
+$rts = @(
+    "bq_core.c", "buraaq_rt.c", "buraaq_std.c", "buraaq_board.c", "buraaq_grid.c",
+    "buraaq_hold.c", "buraaq_stream.c", "buraaq_gfx.c", "buraaq_lumen.c",
+    "buraaq_ai.c", "buraaq_flowdesk.c", "buraaq_server.c"
+) | ForEach-Object { Join-Path $Root "stdlib\runtime\$_" }
+$env:BURAAQ_SYSROOT = Join-Path $Root "stdlib"
 
 Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $Work | Out-Null
@@ -46,7 +58,7 @@ Pop-Location
 $stage0 = Join-Path $Root "compiler-buraaq\target\debug\buraaq-compiler.exe"
 
 function Emit($exe, $out) {
-    cmd /c "`"$exe`" llvm `"$unit`" > `"$out`" 2>nul"
+    cmd /c "`"$exe`" build `"$unit`" --emit-ir -o `"$out`" 2>nul"
     if ($LASTEXITCODE -ne 0) { throw "$(Split-Path $exe -Leaf) exited $LASTEXITCODE compiling the unit" }
 }
 
@@ -63,7 +75,7 @@ function Link($ir, $exe) {
     }
 }
 
-cmd /c "`"$stage0`" llvm `"$unit`" > `"$Work\ir1.ll`" 2>nul"
+cmd /c "`"$stage0`" build `"$unit`" --emit-ir -o `"$Work\ir1.ll`" 2>nul"
 Write-Host ("stage0 -> ir1   {0,6} lines" -f (Get-Content "$Work\ir1.ll").Count)
 
 Link "$Work\ir1.ll" "$Work\stage1.exe"

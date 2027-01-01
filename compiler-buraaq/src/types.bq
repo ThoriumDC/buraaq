@@ -1,0 +1,634 @@
+# Type table. Types are interned: equal types have equal numbers, so a type
+# comparison is an integer comparison.
+module types
+
+use ast
+use lex
+use load
+
+pub const TY_NONE: int = 0
+pub const TY_VOID: int = 1
+pub const TY_BOOL: int = 2
+pub const TY_I8: int = 3
+pub const TY_I16: int = 4
+pub const TY_I32: int = 5
+pub const TY_I64: int = 6
+pub const TY_U8: int = 7
+pub const TY_U16: int = 8
+pub const TY_U32: int = 9
+pub const TY_U64: int = 10
+pub const TY_F32: int = 11
+pub const TY_F64: int = 12
+pub const TY_CHAR: int = 13
+pub const TY_TEXT: int = 14
+pub const TY_RAW: int = 15
+# The type of an expression that does not finish, such as `return`.
+pub const TY_NEVER: int = 16
+# The type of an expression already reported as wrong; agrees with everything.
+pub const TY_ERR: int = 17
+
+pub const K_PRIM: int = 0
+pub const K_PTR: int = 1
+pub const K_LIST: int = 2
+pub const K_MAP: int = 3
+pub const K_OPT: int = 4
+pub const K_RES: int = 5
+pub const K_STRUCT: int = 6
+pub const K_ENUM: int = 7
+pub const K_DYN: int = 8
+pub const K_FNP: int = 9
+pub const K_TASK: int = 10
+pub const K_MUTEX: int = 11
+pub const K_GUARD: int = 12
+pub const K_CHAN: int = 13
+
+pub static TYK: List[int] = []
+pub static TYD: List[int] = []
+pub static TYX: List[int] = []
+pub static TYC: List[int] = []
+pub static TYARG: List[int] = []
+pub static TYUSED: List[int] = []
+static TYKEY: Map[text, int] = {}
+
+# Generic parameters in scope: names and the types bound to them. TPB[0] is the
+# first visible entry and TPB[1] the pointer width of the target in bits.
+pub static TPN: List[text] = []
+pub static TPT: List[int] = []
+pub static TPB: List[int] = [0, 64]
+
+pub fn types_reset() {
+    TYK.clear()
+    TYD.clear()
+    TYX.clear()
+    TYC.clear()
+    TYARG.clear()
+    TYUSED.clear()
+    TYKEY.clear()
+    TPN.clear()
+    TPT.clear()
+    TPB[0] = 0
+    for i in 0..18 {
+        TYK.push(K_PRIM)
+        TYD.push(0)
+        TYX.push(0)
+        TYC.push(0)
+        TYUSED.push(0)
+    }
+}
+
+pub fn mk_type(kind: int, decl: int, args: List[int]) -> int {
+    mut key = "{kind}/{decl}"
+    for a in args {
+        key = "{key},{a}"
+    }
+    if TYKEY.has(key) {
+        return TYKEY[key]
+    }
+    t = TYK.len()
+    TYK.push(kind)
+    TYD.push(decl)
+    TYX.push(TYARG.len())
+    TYC.push(args.len())
+    TYUSED.push(0)
+    for a in args {
+        TYARG.push(a)
+    }
+    TYKEY[key] = t
+    return t
+}
+
+pub fn targ(t: int, i: int) -> int {
+    if i < TYC[t] {
+        return TYARG[TYX[t] + i]
+    }
+    return TY_ERR
+}
+
+pub fn targs_of(t: int) -> List[int] {
+    mut r: List[int] = []
+    for i in 0..TYC[t] {
+        r.push(targ(t, i))
+    }
+    return r
+}
+
+pub fn is_int(t: int) -> bool {
+    return t >= TY_I8 && t <= TY_U64
+}
+
+pub fn is_signed(t: int) -> bool {
+    return t >= TY_I8 && t <= TY_I64
+}
+
+pub fn is_float(t: int) -> bool {
+    return t == TY_F32 || t == TY_F64
+}
+
+pub fn is_num(t: int) -> bool {
+    return t >= TY_I8 && t <= TY_F64
+}
+
+pub fn bits(t: int) -> int {
+    if t == TY_BOOL {
+        return 1
+    }
+    if t == TY_I8 || t == TY_U8 {
+        return 8
+    }
+    if t == TY_I16 || t == TY_U16 {
+        return 16
+    }
+    if t == TY_I64 || t == TY_U64 || t == TY_F64 {
+        return 64
+    }
+    return 32
+}
+
+pub fn bad(t: int) -> bool {
+    return t == TY_ERR || t == TY_NEVER || t == TY_NONE
+}
+
+static PRIMN: List[text] = ["?", "void", "bool", "i8", "i16", "int", "i64", "byte", "u16", "uint", "u64", "f32", "float", "char", "text", "c.ptr", "never", "?"]
+
+# The name of a type as the programmer writes it.
+pub fn ty_name(t: int) -> text {
+    kd = TYK[t]
+    if kd == K_PRIM {
+        return PRIMN[t]
+    }
+    if kd == K_PTR {
+        return "*mut {ty_name(targ(t, 0))}"
+    }
+    if kd == K_FNP {
+        mut s = "fn("
+        for i in 1..TYC[t] {
+            if i > 1 {
+                s = s + ", "
+            }
+            s = s + ty_name(targ(t, i))
+        }
+        s = s + ")"
+        if targ(t, 0) != TY_VOID {
+            s = "{s} -> {ty_name(targ(t, 0))}"
+        }
+        return s
+    }
+    mut base = ""
+    if kd == K_LIST {
+        base = "List"
+    } elif kd == K_MAP {
+        base = "Map"
+    } elif kd == K_OPT {
+        base = "Option"
+    } elif kd == K_RES {
+        base = "Result"
+    } elif kd == K_TASK {
+        base = "Task"
+    } elif kd == K_MUTEX {
+        base = "Mutex"
+    } elif kd == K_GUARD {
+        base = "Guard"
+    } elif kd == K_CHAN {
+        base = "Channel"
+    } elif kd == K_DYN {
+        return "dyn {NS[TYD[t]]}"
+    } else {
+        base = NS[TYD[t]]
+    }
+    if TYC[t] == 0 {
+        return base
+    }
+    mut s = base + "["
+    for i in 0..TYC[t] {
+        if i > 0 {
+            s = s + ", "
+        }
+        s = s + ty_name(targ(t, i))
+    }
+    return s + "]"
+}
+
+# The LLVM type. Marks named types so their definitions are printed once.
+pub fn ll(t: int) -> text {
+    kd = TYK[t]
+    if kd == K_PRIM {
+        if t == TY_VOID || t == TY_NEVER {
+            return "void"
+        }
+        if t == TY_F32 {
+            return "float"
+        }
+        if t == TY_F64 {
+            return "double"
+        }
+        if t == TY_TEXT || t == TY_RAW {
+            return "ptr"
+        }
+        return "i{bits(t)}"
+    }
+    if kd == K_OPT || kd == K_RES || kd == K_STRUCT || kd == K_ENUM {
+        TYUSED[t] = 1
+        return "%ty.{t}"
+    }
+    if kd == K_DYN {
+        return "\{ ptr, ptr \}"
+    }
+    return "ptr"
+}
+
+# As `ll`, for a place that must hold something: void becomes an empty struct.
+pub fn ll_store(t: int) -> text {
+    if t == TY_VOID || t == TY_NEVER {
+        return "\{\}"
+    }
+    return ll(t)
+}
+
+pub fn prim_named(s: text) -> int {
+    if s == "int" || s == "i32" || s == "c.int" {
+        return TY_I32
+    }
+    if s == "text" || s == "c.text" {
+        return TY_TEXT
+    }
+    if s == "bool" {
+        return TY_BOOL
+    }
+    if s == "float" || s == "f64" || s == "c.float" || s == "c.double" {
+        return TY_F64
+    }
+    if s == "void" || s == "c.void" {
+        return TY_VOID
+    }
+    if s == "byte" || s == "u8" || s == "c.char" {
+        return TY_U8
+    }
+    if s == "uint" || s == "u32" || s == "c.uint" {
+        return TY_U32
+    }
+    if s == "i8" {
+        return TY_I8
+    }
+    if s == "i16" {
+        return TY_I16
+    }
+    if s == "u16" {
+        return TY_U16
+    }
+    if s == "i64" || s == "c.long" {
+        return TY_I64
+    }
+    if s == "u64" {
+        return TY_U64
+    }
+    if s == "usize" || s == "c.usize" {
+        if TPB[1] == 64 {
+            return TY_U64
+        }
+        return TY_U32
+    }
+    if s == "isize" {
+        if TPB[1] == 64 {
+            return TY_I64
+        }
+        return TY_I32
+    }
+    if s == "f32" {
+        return TY_F32
+    }
+    if s == "char" {
+        return TY_CHAR
+    }
+    if s == "c.ptr" {
+        return TY_RAW
+    }
+    return 0
+}
+
+pub fn builtin_generic(s: text) -> int {
+    if s == "List" {
+        return K_LIST
+    }
+    if s == "Map" {
+        return K_MAP
+    }
+    if s == "Option" {
+        return K_OPT
+    }
+    if s == "Result" {
+        return K_RES
+    }
+    if s == "Task" || s == "JoinHandle" {
+        return K_TASK
+    }
+    if s == "Mutex" {
+        return K_MUTEX
+    }
+    if s == "Guard" {
+        return K_GUARD
+    }
+    if s == "Channel" {
+        return K_CHAN
+    }
+    return 0
+}
+
+fn generic_arity(kd: int) -> int {
+    if kd == K_MAP || kd == K_RES {
+        return 2
+    }
+    return 1
+}
+
+pub fn tparam(s: text) -> int {
+    mut i = TPN.len() - 1
+    while i >= TPB[0] {
+        if TPN[i] == s {
+            return TPT[i]
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+# Resolve a written type in module `m`. Reports unknown names.
+pub fn resolve(n: int, m: int) -> int {
+    if n == 0 {
+        return TY_VOID
+    }
+    kd = NK[n]
+    if kd == T_PTR {
+        return mk_type(K_PTR, 0, [resolve(NA[n], m)])
+    }
+    if kd == T_DYN {
+        d = find_item(NS[n], m, NT[n])
+        if d == 0 || NK[d] != I_TRAIT {
+            err_at("E0101", "no trait named `{NS[n]}`", NT[n])
+            return TY_ERR
+        }
+        return mk_type(K_DYN, d, [])
+    }
+    if kd == T_FN {
+        args = [resolve(NA[n], m)]
+        mut p = NB[n]
+        while p != 0 {
+            args.push(resolve(p, m))
+            p = NX[p]
+        }
+        return mk_type(K_FNP, 0, args)
+    }
+    s = NS[n]
+    tp = tparam(s)
+    if tp != 0 {
+        return tp
+    }
+    pr = prim_named(s)
+    if pr != 0 {
+        return pr
+    }
+    if s == "bytes" {
+        return mk_type(K_LIST, 0, [TY_U8])
+    }
+    args: List[int] = []
+    mut a = NB[n]
+    while a != 0 {
+        args.push(resolve(a, m))
+        a = NX[a]
+    }
+    d = find_item(s, m, NT[n])
+    bg = builtin_generic(s)
+    if bg != 0 && (d == 0 || is_std_item(d)) {
+        if args.len() != generic_arity(bg) {
+            err_at("E0208", "`{s}` takes {generic_arity(bg)} type argument(s), such as `{s}[int]`", NT[n])
+            return TY_ERR
+        }
+        if bg == K_MAP && args[0] != TY_TEXT && !is_int(args[0]) && !bad(args[0]) {
+            err_at("E0208", "map keys are text or integers, not `{ty_name(args[0])}`", NT[n])
+            return TY_ERR
+        }
+        return mk_type(bg, 0, args)
+    }
+    if d == 0 {
+        if s == "i128" || s == "u128" {
+            err_at("E0101", "`{s}` is not supported; the widest integer is 64 bits", NT[n])
+        } else {
+            err_at("E0101", "no type named `{s}`", NT[n])
+        }
+        return TY_ERR
+    }
+    if NK[d] == I_ALIAS {
+        return resolve(NA[d], item_mod(d))
+    }
+    if NK[d] == I_STRUCT || NK[d] == I_ENUM {
+        want = list_len(NE[d])
+        if args.len() != want {
+            err_at("E0208", "`{s}` takes {want} type argument(s), found {args.len()}", NT[n])
+            return TY_ERR
+        }
+        if NK[d] == I_STRUCT {
+            return mk_type(K_STRUCT, d, args)
+        }
+        return mk_type(K_ENUM, d, args)
+    }
+    if NK[d] == I_TRAIT {
+        err_at("E0101", "`{s}` is a trait; write `dyn {s}` or a generic `[T: {s}]`", NT[n])
+    } else {
+        err_at("E0101", "`{s}` is not a type", NT[n])
+    }
+    return TY_ERR
+}
+
+# Run `f` style scopes by hand: push the bindings of `d`'s type parameters.
+pub fn env_enter(params: int, args: List[int]) -> int {
+    old = TPB[0]
+    TPB[0] = TPN.len()
+    mut p = params
+    mut i = 0
+    while p != 0 {
+        TPN.push(NS[p])
+        if i < args.len() {
+            TPT.push(args[i])
+        } else {
+            TPT.push(TY_ERR)
+        }
+        i = i + 1
+        p = NX[p]
+    }
+    return old
+}
+
+pub fn env_leave(old: int) {
+    TPN.truncate(TPB[0])
+    TPT.truncate(TPB[0])
+    TPB[0] = old
+}
+
+# Type of a field or variant field node belonging to struct or enum type `t`.
+pub fn member_type(t: int, field: int) -> int {
+    d = TYD[t]
+    old = env_enter(NE[d], targs_of(t))
+    r = resolve(NA[field], item_mod(d))
+    env_leave(old)
+    return r
+}
+
+# True when a local of this type owns something that is released at scope end.
+pub fn droppable(t: int) -> bool {
+    if TYK[t] == K_GUARD {
+        return true
+    }
+    if t == TY_TEXT || TYK[t] == K_LIST || TYK[t] == K_MAP {
+        return true
+    }
+    if TYK[t] != K_STRUCT {
+        return false
+    }
+    d = TYD[t]
+    if NC[d] != 0 {
+        return true
+    }
+    mut f = NA[d]
+    while f != 0 {
+        if NK[NA[f]] == T_NAME && prim_named(NS[NA[f]]) == 0 {
+            if droppable(member_type(t, f)) {
+                return true
+            }
+        }
+        f = NX[f]
+    }
+    return false
+}
+
+# Index of variant node `v` in the flattened enum layout.
+pub fn variant_base(d: int, v: int) -> int {
+    mut off = 1
+    mut x = NA[d]
+    while x != 0 && x != v {
+        off = off + list_len(NA[x])
+        x = NX[x]
+    }
+    return off
+}
+
+pub fn variant_tag(d: int, v: int) -> int {
+    mut i = 0
+    mut x = NA[d]
+    while x != 0 && x != v {
+        i = i + 1
+        x = NX[x]
+    }
+    return i
+}
+
+pub fn find_variant(d: int, name: text) -> int {
+    mut x = NA[d]
+    while x != 0 {
+        if NS[x] == name {
+            return x
+        }
+        x = NX[x]
+    }
+    return 0
+}
+
+# Does `t` hold a `target` directly, without a list or pointer between them?
+fn holds(t: int, target: int, depth: int) -> bool {
+    if depth > 40 {
+        return true
+    }
+    kd = TYK[t]
+    if kd == K_OPT || kd == K_RES {
+        for i in 0..TYC[t] {
+            if targ(t, i) == target || holds(targ(t, i), target, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if kd == K_STRUCT {
+        mut f = NA[TYD[t]]
+        while f != 0 {
+            ft = member_type(t, f)
+            if ft == target || holds(ft, target, depth + 1) {
+                return true
+            }
+            f = NX[f]
+        }
+        return false
+    }
+    if kd == K_ENUM {
+        mut v = NA[TYD[t]]
+        while v != 0 {
+            mut f = NA[v]
+            while f != 0 {
+                ft = member_type(t, f)
+                if ft == target || holds(ft, target, depth + 1) {
+                    return true
+                }
+                f = NX[f]
+            }
+            v = NX[v]
+        }
+    }
+    return false
+}
+
+# LLVM definitions of every named type in use. Defining one can use another, so
+# this walks the table until it stops growing.
+pub fn type_defs(out: List[text]) {
+    done: List[int] = []
+    mut again = true
+    while again {
+        again = false
+        mut t = 18
+        while t < TYK.len() {
+            while done.len() <= t {
+                done.push(0)
+            }
+            if TYUSED[t] == 1 && done[t] == 0 {
+                done[t] = 1
+                again = true
+                out.push("%ty.{t} = type {type_body(t)}")
+            }
+            t = t + 1
+        }
+    }
+}
+
+fn type_body(t: int) -> text {
+    kd = TYK[t]
+    d = TYD[t]
+    if kd == K_OPT {
+        return "\{ i1, {ll_store(targ(t, 0))} \}"
+    }
+    if kd == K_RES {
+        return "\{ i1, {ll_store(targ(t, 0))}, {ll_store(targ(t, 1))} \}"
+    }
+    if holds(t, t, 0) {
+        err_at("E0212", "`{NS[d]}` contains itself; hold it in a `List` instead", NT[d])
+        return "\{ i8 \}"
+    }
+    mut s = ""
+    if kd == K_STRUCT {
+        mut f = NA[d]
+        while f != 0 {
+            if s != "" {
+                s = s + ", "
+            }
+            s = s + ll_store(member_type(t, f))
+            f = NX[f]
+        }
+        return "\{ {s} \}"
+    }
+    s = "i32"
+    mut v = NA[d]
+    while v != 0 {
+        mut f = NA[v]
+        while f != 0 {
+            s = "{s}, {ll_store(member_type(t, f))}"
+            f = NX[f]
+        }
+        v = NX[v]
+    }
+    return "\{ {s} \}"
+}

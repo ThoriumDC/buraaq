@@ -98,11 +98,14 @@ void buraaq_eprint_str_ln(const char *s) {
 
 void buraaq_exit(int32_t code) { exit(code); }
 
+void bq_share(void *p, int32_t kind);
+
 static char *buraaq_dup(const char *s) {
     if (!s) s = "";
     size_t n = strlen(s) + 1;
     char *p = (char *)malloc(n);
     if (p) memcpy(p, s, n);
+    if (p) bq_share(p, 1);
     return p;
 }
 

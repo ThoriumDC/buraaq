@@ -2,7 +2,7 @@
 
 Buraaq provides **memory safety by default**, **deterministic destruction**, and **no garbage collector** for normal systems programming. Safety is enforced by **Guarded Flow Analysis (GFA)** at compile time; the programmer never writes lifetime annotations.
 
-**Guest today:** `give x =` does not lower. Use `x =`. `give` stays reserved.
+**Guest today:** `give x =` does not lower. Use `x =`. `give` stays reserved. Heap text, lists, and maps are reference-counted when stored. A local is not released when its scope ends.
 
 ---
 
