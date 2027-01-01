@@ -82,26 +82,28 @@ jobs:
           Write-Host "bq_core ok"
       - name: Self-host tests
         if: runner.os == 'Windows'
-        shell: powershell
+        shell: pwsh
         run: |
           $out = Join-Path $env:TEMP "bq-selfhost-test.log"
           & powershell -File scripts/selfhost-test.ps1 *>&1 | Tee-Object -FilePath $out
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $tail = (Get-Content -Raw $out -ErrorAction SilentlyContinue)
+            if ($tail) { $tail = ($tail -replace '\s+', ' ').Trim() }
             if ($tail.Length -gt 1500) { $tail = $tail.Substring($tail.Length - 1500) }
             Write-Host "::error::selfhost-test.ps1 exit $code $tail"
             exit $code
           }
       - name: Product verify
         if: runner.os == 'Windows'
-        shell: powershell
+        shell: pwsh
         run: |
           $out = Join-Path $env:TEMP "bq-selfhost-verify.log"
           & powershell -File scripts/selfhost-verify.ps1 *>&1 | Tee-Object -FilePath $out
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $tail = (Get-Content -Raw $out -ErrorAction SilentlyContinue)
+            if ($tail) { $tail = ($tail -replace '\s+', ' ').Trim() }
             if ($tail.Length -gt 1500) { $tail = $tail.Substring($tail.Length - 1500) }
             Write-Host "::error::selfhost-verify.ps1 exit $code $tail"
             exit $code

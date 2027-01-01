@@ -113,7 +113,11 @@ function Assert-Selftest($exe, $label) {
     if (Test-Path $outFile) { $printed = Get-Content -Raw $outFile -ErrorAction SilentlyContinue }
     $err = ""
     if (Test-Path $errFile) { $err = Get-Content -Raw $errFile -ErrorAction SilentlyContinue }
-    if ($code -ne 0) { throw "$label test failed code=$code err=$err out=$printed" }
+    if ($code -ne 0) {
+        $flatErr = (($err | Out-String) -replace '\s+', ' ').Trim()
+        $flatOut = (($printed | Out-String) -replace '\s+', ' ').Trim()
+        throw "$label test failed code=$code err=$flatErr out=$flatOut"
+    }
     $got = ($printed | ForEach-Object { $_.Trim() })
     if ($got -ne $Want) { throw "$label stdout want $Want got '$got'" }
     Write-Host "PASS $label selftest -> $Want"
@@ -132,7 +136,9 @@ $Product = Join-Path $Work "product.exe"
 $GuestOut = Join-Path $Work "guest.out"
 $code = Invoke-Native $Stage0 @("build", $GuestSrc, "--emit-ir", "-o", $Ir) $GuestOut $Err
 if ($code -ne 0 -or -not (Test-Path $Ir)) {
-    throw "stage0 llvm of the guest failed code=$code err=$(Get-Content -Raw $Err -ErrorAction SilentlyContinue) out=$(Get-Content -Raw $GuestOut -ErrorAction SilentlyContinue)"
+    $flatErr = (((Get-Content -Raw $Err -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    $flatOut = (((Get-Content -Raw $GuestOut -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    throw "stage0 llvm of the guest failed code=$code err=$flatErr out=$flatOut"
 }
 Link-Guest $Ir $Product
 
@@ -144,7 +150,9 @@ $Stage1 = Join-Path $Work "stage1.exe"
 $GuestOut2 = Join-Path $Work "guest2.out"
 $code = Invoke-Native $Product @("build", $GuestSrc, "--emit-ir", "-o", $Ir2) $GuestOut2 $Err2
 if ($code -ne 0 -or -not (Test-Path $Ir2)) {
-    throw "product llvm of the guest failed code=$code err=$(Get-Content -Raw $Err2 -ErrorAction SilentlyContinue) out=$(Get-Content -Raw $GuestOut2 -ErrorAction SilentlyContinue)"
+    $flatErr = (((Get-Content -Raw $Err2 -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    $flatOut = (((Get-Content -Raw $GuestOut2 -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    throw "product llvm of the guest failed code=$code err=$flatErr out=$flatOut"
 }
 Link-Guest $Ir2 $Stage1
 Assert-Selftest $Stage1 "stage1"

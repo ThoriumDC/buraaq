@@ -163,7 +163,7 @@ $gErr = Join-Path $Work "golden.err"
 $code = Invoke-Native $Bq @("run", $Golden) $gOut $gErr
 $printed = ""
 if (Test-Path $gOut) { $printed = Get-Content -Raw $gOut -ErrorAction SilentlyContinue }
-if ($code -ne 0) { throw "golden run failed: $(Get-Content -Raw $gErr -ErrorAction SilentlyContinue)" }
+if ($code -ne 0) { throw ("golden run failed: " + (((Get-Content -Raw $gErr -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()) }
 Assert-Printed $printed "5" "golden/sample.bq"
 
 $stOut = Join-Path $Work "selftest.exe"
@@ -173,7 +173,7 @@ $sErr = Join-Path $Work "selftest.err"
 $code = Invoke-Native $Bq @("test", $Selftest) $sOut $sErr
 $printed = ""
 if (Test-Path $sOut) { $printed = Get-Content -Raw $sOut -ErrorAction SilentlyContinue }
-if ($code -ne 0) { throw "selftest failed: $(Get-Content -Raw $sErr -ErrorAction SilentlyContinue)" }
+if ($code -ne 0) { throw ("selftest failed: " + (((Get-Content -Raw $sErr -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()) }
 Assert-Printed $printed "413489" "selftest"
 
 $proj = Join-Path $Work "hello"
@@ -190,7 +190,11 @@ $env:BURAAQ_RUN_OUT = $helloOut
 $hOut = Join-Path $Work "hello.out"
 $hErr = Join-Path $Work "hello.err"
 $code = Invoke-Native $Bq @("-C", $proj, "run") $hOut $hErr
-if ($code -ne 0) { throw "project run failed: $(Get-Content -Raw $hErr -ErrorAction SilentlyContinue) $(Get-Content -Raw $hOut -ErrorAction SilentlyContinue)" }
+if ($code -ne 0) {
+    $flatErr = (((Get-Content -Raw $hErr -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    $flatOut = (((Get-Content -Raw $hOut -ErrorAction SilentlyContinue) | Out-String) -replace '\s+', ' ').Trim()
+    throw "project run failed code=$code err=$flatErr out=$flatOut"
+}
 Write-Host "PASS new --cli then run"
 
 $stress = @(

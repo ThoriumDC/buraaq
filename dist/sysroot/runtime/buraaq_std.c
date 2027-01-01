@@ -768,7 +768,7 @@ static char *win_exec_path(const char *arg) {
         }
         memcpy(exe, path, n);
         memcpy(exe + n, ".exe", 5);
-        if (win_is_file(exe) || strchr(path, '\\') != NULL) {
+        if (win_is_file(exe) || (strchr(path, '\\') != NULL && !win_is_file(path))) {
             free(path);
             return exe;
         }
@@ -861,8 +861,12 @@ int32_t buraaq_process_run(int32_t h) {
         memset(&pi, 0, sizeof(pi));
         si.cb = sizeof(si);
         BOOL ok = CreateProcessA(NULL, cl.p, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        if (!ok) {
+            fprintf(stderr, "cannot start %s (%lu)\n", cl.p ? cl.p : "", (unsigned long)GetLastError());
+            bq_free(cl.p);
+            return -1;
+        }
         bq_free(cl.p);
-        if (!ok) return -1;
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 1;
         GetExitCodeProcess(pi.hProcess, &code);
