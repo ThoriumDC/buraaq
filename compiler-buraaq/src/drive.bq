@@ -6,9 +6,13 @@ use lex
 use gen
 use std.fs.{read, write, exists, mkdir, chdir}
 use std.os.{arg, args, exit, getenv}
-use std.io.{eprintln, println}
+use std.io.{eprintln, println, read_line}
+use ship.{pack_built, cmd_launch, cmd_ship_put, cmd_dock}
 use std.process.{argv_new, argv_push, argv_run, argv_free}
 use std.text.{slice, len}
+use fmt.cmd_fmt
+use lsp.cmd_lsp
+use pkg.{cmd_add, cmd_fetch, cmd_index}
 
 fn clang_bin() -> text {
     c = getenv("BURAAQ_CLANG")
@@ -144,6 +148,11 @@ fn link_host(ll: text, out: text, release: int) -> int {
     } else {
         argv_push(h, "-lm")
         argv_push(h, "-lpthread")
+        if exists("/usr/include/openssl/ssl.h") || exists("/usr/include/x86_64-linux-gnu/openssl/ssl.h") {
+            argv_push(h, "-DBURAAQ_OPENSSL")
+            argv_push(h, "-lssl")
+            argv_push(h, "-lcrypto")
+        }
     }
     code = argv_run(h)
     argv_free(h)
@@ -280,7 +289,7 @@ fn source_arg() -> text {
             i = i + 2
         } elif len(a) > 0 && slice(a, 0, 1) == "-" {
             i = i + 1
-        } elif seen_cmd == 0 && (a == "build" || a == "run" || a == "check" || a == "test") {
+        } elif seen_cmd == 0 && (a == "build" || a == "run" || a == "check" || a == "test" || a == "fmt" || a == "lsp" || a == "lsp-server" || a == "add" || a == "fetch" || a == "index" || a == "script" || a == "new" || a == "doctor" || a == "chips" || a == "flash" || a == "pack" || a == "launch" || a == "ship" || a == "dock" || a == "shell" || a == "repl") {
             seen_cmd = 1
             i = i + 1
         } else {
@@ -297,7 +306,26 @@ pub fn usage() {
     eprintln("  buraaq check FILE.bq [--strict]")
     eprintln("  buraaq test FILE.bq")
     eprintln("  buraaq chips")
+    eprintln("  buraaq fmt FILE.bq")
+    eprintln("  buraaq lsp")
+    eprintln("  buraaq -e SNIPPET")
+    eprintln("  buraaq add NAME")
+    eprintln("  buraaq pack")
+    eprintln("  buraaq launch FILE.bur")
+    eprintln("  buraaq ship [HOST]")
+    eprintln("  buraaq dock")
     eprintln("  buraaq --version")
+}
+
+fn arg_after(name: text) -> text {
+    mut i = 1
+    while i < args() {
+        if arg(i) == name && i + 1 < args() {
+            return arg(i + 1)
+        }
+        i = i + 1
+    }
+    return ""
 }
 
 fn command_name() -> text {
@@ -350,10 +378,49 @@ fn cmd_new() -> int {
     return 0
 }
 
+fn cmd_shell() -> int {
+    eprintln("buraaq shell. Type a statement, or :quit")
+    mut go = 1
+    while go == 1 {
+        line = read_line()
+        if line == ":quit" || line == ":q" {
+            go = 0
+        } elif len(line) > 0 {
+            src = "fn main() \{\n    " + line + "\n\}\n"
+            if !write(".buraaq-eval.bq", src) {
+                eprintln("cannot write .buraaq-eval.bq")
+                return 1
+            }
+            cmd_run(".buraaq-eval.bq", 0, 0)
+        }
+    }
+    return 0
+}
+
+fn entry_src() -> text {
+    src = source_arg()
+    if len(src) == 0 && exists("src/main.bq") {
+        return "src/main.bq"
+    }
+    return src
+}
+
+fn cmd_pack() -> int {
+    src = entry_src()
+    if len(src) == 0 {
+        eprintln("buraaq pack: no src/main.bq")
+        return 1
+    }
+    exe = default_out(src)
+    if cmd_build(src, exe, flag_present("--release"), 0, flag_present("--strict")) != 0 {
+        return 1
+    }
+    return pack_built(exe, "target/ship/app.bur")
+}
+
 pub fn dispatch() -> int {
     if args() < 2 {
-        usage()
-        return 0
+        return cmd_shell()
     }
     dir = flag_value("-C")
     if len(dir) > 0 && !chdir(dir) {
@@ -377,6 +444,62 @@ pub fn dispatch() -> int {
     }
     if cmd == "new" {
         return cmd_new()
+    }
+    if cmd == "fmt" {
+        return cmd_fmt(arg_after("fmt"))
+    }
+    if cmd == "lsp" || cmd == "lsp-server" {
+        return cmd_lsp()
+    }
+    if cmd == "add" {
+        return cmd_add(arg_after("add"), flag_value("--from"))
+    }
+    if cmd == "fetch" {
+        return cmd_fetch(arg_after("fetch"), flag_value("--to"))
+    }
+    if cmd == "index" {
+        return cmd_index(arg_after("index"))
+    }
+    if cmd == "pack" {
+        return cmd_pack()
+    }
+    if cmd == "launch" {
+        return cmd_launch(arg_after("launch"))
+    }
+    if cmd == "ship" {
+        if cmd_pack() != 0 {
+            return 1
+        }
+        host = arg_after("ship")
+        if len(host) == 0 {
+            return cmd_launch("target/ship/app.bur")
+        }
+        return cmd_ship_put(host, "target/ship/app.bur", "app")
+    }
+    if cmd == "dock" {
+        mut pubbind = 0
+        if flag_present("--public") == 1 {
+            pubbind = 1
+        }
+        return cmd_dock(pubbind)
+    }
+    if cmd == "shell" || cmd == "repl" {
+        return cmd_shell()
+    }
+    if cmd == "script" {
+        return cmd_run(arg_after("script"), flag_present("--release"), flag_present("--strict"))
+    }
+    if flag_present("-e") == 1 {
+        snippet = flag_value("-e")
+        if len(snippet) == 0 {
+            eprintln("buraaq -e SNIPPET")
+            return 2
+        }
+        if !write(".buraaq-eval.bq", snippet + "\n") {
+            eprintln("cannot write .buraaq-eval.bq")
+            return 1
+        }
+        return cmd_run(".buraaq-eval.bq", 0, 0)
     }
     if cmd == "--help" || cmd == "-h" || cmd == "help" {
         usage()

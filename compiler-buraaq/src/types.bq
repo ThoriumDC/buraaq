@@ -477,6 +477,9 @@ pub fn droppable(t: int) -> bool {
     if TYK[t] == K_GUARD {
         return true
     }
+    if t == TY_TEXT || TYK[t] == K_LIST || TYK[t] == K_MAP {
+        return true
+    }
     if TYK[t] != K_STRUCT {
         return false
     }

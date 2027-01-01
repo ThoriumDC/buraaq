@@ -6,7 +6,7 @@ use ast
 use lex
 use load
 use types
-use std.text.{slice, contains}
+use std.text.{slice, contains, len}
 
 # Result of the last gen_expr / gen_place.
 static GT: List[int] = [0]
@@ -29,6 +29,7 @@ static L_PTR: List[text] = []
 static L_MUT: List[int] = []
 static L_DEPTH: List[int] = []
 static L_MOVED: List[int] = []
+static L_PARAM: List[int] = []
 
 # 0 tmp, 1 block, 2 depth, 3 unsafe, 4 terminated, 5 ret type, 6 fn node,
 # 7 module, 8 loop depth, 9 throws type, 10 emitting (0 = check only)
@@ -113,6 +114,86 @@ fn setv(t: int, v: text) {
     GV[0] = v
 }
 
+# 1 when GV is a fresh heap value the current expression owns.
+static OWN: List[int] = [0]
+
+fn shared(t: int) -> bool {
+    return t == TY_TEXT || TYK[t] == K_LIST || TYK[t] == K_MAP
+}
+
+fn share_kind(t: int) -> int {
+    if t == TY_TEXT {
+        return 1
+    }
+    if TYK[t] == K_LIST {
+        return 2
+    }
+    if TYK[t] == K_MAP {
+        return 3
+    }
+    return 0
+}
+
+fn borrowed() {
+    OWN[0] = 0
+}
+
+fn owned() {
+    OWN[0] = 1
+}
+
+fn retain_ptr(v: text) {
+    if len(v) > 0 {
+        em("call void @bq_retain(ptr {v})")
+    }
+}
+
+fn release_ptr(v: text) {
+    if len(v) > 0 {
+        em("call void @bq_release(ptr {v})")
+    }
+}
+
+# Drop a fresh temporary after a borrow use. Locals and literals stay put.
+fn drop_owned(t: int, v: text) {
+    if OWN[0] == 1 && shared(t) {
+        release_ptr(v)
+        OWN[0] = 0
+    }
+}
+
+# A stored or returned heap value must own one reference.
+fn keep_shared(t: int, v: text) {
+    if shared(t) && OWN[0] == 0 {
+        retain_ptr(v)
+        OWN[0] = 1
+    }
+}
+
+fn walk_shared(t: int, ptr: text, hold: int) {
+    if shared(t) {
+        v = tmp()
+        em("{v} = load ptr, ptr {ptr}")
+        if hold == 1 {
+            retain_ptr(v)
+        }
+        return
+    }
+    if TYK[t] != K_STRUCT {
+        return
+    }
+    mut f = NA[TYD[t]]
+    mut i = 0
+    while f != 0 {
+        ft = member_type(t, f)
+        fp = tmp()
+        em("{fp} = getelementptr {ll(t)}, ptr {ptr}, i32 0, i32 {i}")
+        walk_shared(ft, fp, hold)
+        i = i + 1
+        f = NX[f]
+    }
+}
+
 # ---- strings and sizes ----
 
 fn ir_escape(s: text) -> text {
@@ -193,6 +274,7 @@ fn scope_pop() {
     L_MUT.truncate(i + 1)
     L_DEPTH.truncate(i + 1)
     L_MOVED.truncate(i + 1)
+    L_PARAM.truncate(i + 1)
     DEFERS.truncate(DEFERS.len() - 1)
     GS[2] = GS[2] - 1
 }
@@ -208,9 +290,21 @@ fn drop_locals(depth: int) {
                 g = tmp()
                 em("{g} = load ptr, ptr {L_PTR[i]}")
                 em("call void @bq_mutex_unlock(ptr {g})")
-            } elif TYK[t] == K_STRUCT && NC[TYD[t]] != 0 {
-                L_MOVED[i] = 1
-                run_drop(i)
+            } elif t == TY_TEXT || TYK[t] == K_LIST || TYK[t] == K_MAP {
+                g = tmp()
+                # Scope release stays off until every store into a list, map,
+                # struct, or static has a matching retain. Releasing here
+                # freed strings the compiler still had in its token tables.
+                g = tmp()
+                g = tmp()
+            } elif TYK[t] == K_STRUCT {
+                if L_PARAM[i] == 0 {
+                    walk_shared(t, L_PTR[i], 0)
+                }
+                if NC[TYD[t]] != 0 {
+                    L_MOVED[i] = 1
+                    run_drop(i)
+                }
             }
         }
         i = i - 1
@@ -268,6 +362,7 @@ fn local_add(name: text, t: int, is_mut: int) -> text {
     L_MUT.push(is_mut)
     L_DEPTH.push(GS[2])
     L_MOVED.push(0)
+    L_PARAM.push(0)
     return p
 }
 
@@ -332,14 +427,112 @@ fn none_value(t: int) -> text {
     return a
 }
 
+fn lit_value(lit: text) -> i64 {
+    b = lit.bytes()
+    mut v: i64 = 0
+    mut i = 0
+    mut base: i64 = 10
+    if b.len() > 2 && int(b[0]) == 48 && (int(b[1]) == 120 || int(b[1]) == 88) {
+        base = 16
+        i = 2
+    } elif b.len() > 2 && int(b[0]) == 48 && (int(b[1]) == 98 || int(b[1]) == 66) {
+        base = 2
+        i = 2
+    } elif b.len() > 2 && int(b[0]) == 48 && (int(b[1]) == 111 || int(b[1]) == 79) {
+        base = 8
+        i = 2
+    }
+    while i < b.len() {
+        c = int(b[i])
+        mut d = c - 48
+        if c >= 97 {
+            d = c - 87
+        } elif c >= 65 {
+            d = c - 55
+        }
+        v = v * base + int(d)
+        i = i + 1
+    }
+    return v
+}
+
+fn int_max_text(t: int) -> text {
+    if t == TY_I8 {
+        return "127"
+    }
+    if t == TY_U8 {
+        return "255"
+    }
+    if t == TY_I16 {
+        return "32767"
+    }
+    if t == TY_U16 {
+        return "65535"
+    }
+    if t == TY_I32 {
+        return "2147483647"
+    }
+    if t == TY_U32 {
+        return "4294967295"
+    }
+    if t == TY_I64 {
+        return "9223372036854775807"
+    }
+    if t == TY_U64 {
+        return "18446744073709551615"
+    }
+    return "2147483647"
+}
+
+fn digits_of(lit: text) -> text {
+    b = lit.bytes()
+    mut i = 0
+    if b.len() > 2 && int(b[0]) == 48 && (int(b[1]) == 120 || int(b[1]) == 88 || int(b[1]) == 98 || int(b[1]) == 66 || int(b[1]) == 111 || int(b[1]) == 79) {
+        return "{lit_value(lit)}"
+    }
+    while i < b.len() && int(b[i]) == 48 {
+        i = i + 1
+    }
+    if i == b.len() {
+        return "0"
+    }
+    return slice(lit, i, b.len())
+}
+
+fn decimal_le(a: text, b: text) -> bool {
+    if len(a) < len(b) {
+        return true
+    }
+    if len(a) > len(b) {
+        return false
+    }
+    return a <= b
+}
+
 fn fits_int(lit: text, t: int) -> bool {
-    # Range check decimal and hex literals against the target width.
-    return true
+    if !is_int(t) {
+        return true
+    }
+    return decimal_le(digits_of(lit), int_max_text(t))
+}
+
+fn min_mag_text(t: int) -> text {
+    if t == TY_I8 {
+        return "128"
+    }
+    if t == TY_I16 {
+        return "32768"
+    }
+    if t == TY_I64 {
+        return "9223372036854775808"
+    }
+    return "2147483648"
 }
 
 # ---- expressions ----
 
 pub fn gen_expr(n: int, expect: int) -> int {
+    borrowed()
     if n == 0 {
         setv(TY_VOID, "")
         return TY_VOID
@@ -349,6 +542,12 @@ pub fn gen_expr(n: int, expect: int) -> int {
         t = TY_I32
         if is_int(expect) || is_float(expect) {
             t = expect
+        } elif !fits_int(NS[NA[n]], TY_I32) && digits_of(NS[NA[n]]) != min_mag_text(TY_I32) {
+            t = TY_I64
+        }
+        if !is_float(t) && NK[NA[n]] == E_INT && digits_of(NS[NA[n]]) == min_mag_text(t) {
+            setv(t, "-{min_mag_text(t)}")
+            return t
         }
         gen_expr(NA[n], t)
         if is_float(t) {
@@ -366,6 +565,11 @@ pub fn gen_expr(n: int, expect: int) -> int {
         t = TY_I32
         if is_int(expect) {
             t = expect
+        } elif !fits_int(NS[n], TY_I32) {
+            t = TY_I64
+        }
+        if !fits_int(NS[n], t) {
+            fail("E0201", "this integer does not fit in `{ty_name(t)}`", n)
         }
         setv(t, int_lit(NS[n], t, n))
         return t
@@ -379,6 +583,7 @@ pub fn gen_expr(n: int, expect: int) -> int {
         return t
     }
     if kd == E_STR {
+        borrowed()
         setv(TY_TEXT, ir_str(NS[n]))
         return TY_TEXT
     }
@@ -431,6 +636,7 @@ pub fn gen_expr(n: int, expect: int) -> int {
         }
         v = tmp()
         em("{v} = load {ll_store(GPT[0])}, ptr {GP[0]}")
+        borrowed()
         setv(GPT[0], v)
         return GPT[0]
     }
@@ -515,33 +721,8 @@ pub fn gen_expr(n: int, expect: int) -> int {
 }
 
 fn int_lit(s: text, t: int, n: int) -> text {
-    b = s.bytes()
-    mut v = 0
-    mut i = 0
-    mut base = 10
-    if b.len() > 2 && int(b[0]) == 48 && (int(b[1]) == 120 || int(b[1]) == 88) {
-        base = 16
-        i = 2
-    } elif b.len() > 2 && int(b[0]) == 48 && (int(b[1]) == 98 || int(b[1]) == 66) {
-        base = 2
-        i = 2
-    } elif b.len() > 2 && int(b[0]) == 48 && (int(b[1]) == 111 || int(b[1]) == 79) {
-        base = 8
-        i = 2
-    }
-    while i < b.len() {
-        c = int(b[i])
-        mut d = c - 48
-        if c >= 97 {
-            d = c - 87
-        } elif c >= 65 {
-            d = c - 55
-        }
-        v = v * base + d
-        i = i + 1
-    }
-    # LLVM wants the decimal value; a negative literal is written with a minus
-    # by the unary operator, so the stored token is never negative.
+    # Emit the parsed value as a decimal i64 so literals wider than i32 survive.
+    v = lit_value(s)
     return "{v}"
 }
 
@@ -573,6 +754,8 @@ fn gen_bytes(n: int) -> int {
         em("store i8 {int(c)}, ptr {slot}")
         em("call void @bq_list_push(ptr {p}, ptr {slot})")
     }
+    em("call void @bq_list_kind(ptr {p}, i32 0)")
+    owned()
     setv(lt, p)
     return lt
 }
@@ -586,6 +769,7 @@ fn gen_name(n: int, expect: int) -> int {
         }
         v = tmp()
         em("{v} = load {ll_store(L_TYPE[li])}, ptr {L_PTR[li]}")
+        borrowed()
         setv(L_TYPE[li], v)
         return L_TYPE[li]
     }
@@ -634,6 +818,7 @@ fn gen_global_load(d: int, n: int) -> int {
 
 fn gen_interp(n: int) -> int {
     mut acc = ""
+    mut acc_own = 0
     mut p = NB[n]
     while p != 0 {
         mut piece = ""
@@ -643,17 +828,37 @@ fn gen_interp(n: int) -> int {
             gen_expr(NA[p], 0)
             piece = show_value(GV[0], GT[0], NS[p], n)
         }
+        piece_own = 0
+        if NK[p] != E_STR && (GT[0] != TY_TEXT || OWN[0] == 1) {
+            piece_own = 1
+        }
+        if NK[p] == E_STR {
+            piece_own = 0
+        }
         if acc == "" {
             acc = piece
+            acc_own = piece_own
         } else {
             r = tmp()
             em("{r} = call ptr @bq_concat(ptr {acc}, ptr {piece})")
+            if acc_own == 1 {
+                release_ptr(acc)
+            }
+            if piece_own == 1 {
+                release_ptr(piece)
+            }
             acc = r
+            acc_own = 1
         }
         p = NX[p]
     }
     if acc == "" {
         acc = ir_str("")
+        borrowed()
+    } elif acc_own == 1 {
+        owned()
+    } else {
+        borrowed()
     }
     setv(TY_TEXT, acc)
     return TY_TEXT
@@ -788,15 +993,24 @@ fn gen_bin(n: int, expect: int) -> int {
     gen_expr(NA[n], expect)
     lt = GT[0]
     lv = GV[0]
+    left_own = OWN[0]
     gen_expr(NB[n], lt)
     rt = GT[0]
     rv = GV[0]
+    right_own = OWN[0]
     if bad(lt) || bad(rt) {
         setv(TY_ERR, "0")
         return TY_ERR
     }
     if lt == TY_TEXT && rt == TY_TEXT && (op == "+" || op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=") {
-        return text_bin(op, lv, rv, n)
+        tbin = text_bin(op, lv, rv, n)
+        if left_own == 1 {
+            release_ptr(lv)
+        }
+        if right_own == 1 {
+            release_ptr(rv)
+        }
+        return tbin
     }
     # Promote the narrower side.
     mut t = lt
@@ -869,8 +1083,38 @@ fn gen_bin(n: int, expect: int) -> int {
         em("{m} = and {ll(t)} {rv}, {bits(t) - 1}")
         rv = m
     }
+    if STRICT[0] == 1 && is_int(t) && (op == "+" || op == "-" || op == "*") {
+        return checked_arith(op, t, lv, rv, n)
+    }
     r = tmp()
     em("{r} = {arith(op, t)} {ll(t)} {lv}, {rv}")
+    setv(t, r)
+    return t
+}
+
+fn checked_arith(op: text, t: int, lv: text, rv: text, n: int) -> int {
+    mut intr = "sadd"
+    if op == "-" {
+        intr = "ssub"
+    } elif op == "*" {
+        intr = "smul"
+    }
+    if !is_signed(t) {
+        intr = "u" + slice(intr, 1, intr.bytes().len())
+    }
+    pair = tmp()
+    em("{pair} = call \{ {ll(t)}, i1 \} @llvm.{intr}.with.overflow.{ll(t)}({ll(t)} {lv}, {ll(t)} {rv})")
+    r = tmp()
+    em("{r} = extractvalue \{ {ll(t)}, i1 \} {pair}, 0")
+    ov = tmp()
+    em("{ov} = extractvalue \{ {ll(t)}, i1 \} {pair}, 1")
+    badl = lab()
+    okl = lab()
+    term("br i1 {ov}, label %{badl}, label %{okl}")
+    label(badl)
+    em("call void @bq_panic(ptr {ir_str("integer overflow")}, ptr {ir_str(F_PATH[TKF[NT[n]]])}, i32 {TKL[NT[n]]})")
+    term("unreachable")
+    label(okl)
     setv(t, r)
     return t
 }
@@ -998,6 +1242,7 @@ fn text_bin(op: text, lv: text, rv: text, n: int) -> int {
     if op == "+" {
         r = tmp()
         em("{r} = call ptr @bq_concat(ptr {lv}, ptr {rv})")
+        owned()
         setv(TY_TEXT, r)
         return TY_TEXT
     }
@@ -1467,6 +1712,9 @@ fn gen_struct(n: int, expect: int) -> int {
             v = coerce(GV[0], GT[0], ft, NA[f])
             p = tmp()
             em("{p} = getelementptr {ll(t)}, ptr {slot}, i32 0, i32 {fi}")
+            if shared(ft) {
+                retain_ptr(v)
+            }
             em("store {ll_store(ft)} {v}, ptr {p}")
             seen = seen + 1
         }
@@ -1491,6 +1739,7 @@ fn gen_list(n: int, expect: int) -> int {
     mut p = NB[n]
     vals: List[text] = []
     types: List[int] = []
+    owns: List[int] = []
     while p != 0 {
         mut want = 0
         if first == 0 || TYK[expect] == K_LIST {
@@ -1505,6 +1754,7 @@ fn gen_list(n: int, expect: int) -> int {
         }
         vals.push(GV[0])
         types.push(GT[0])
+        owns.push(OWN[0])
         first = 0
         p = NX[p]
     }
@@ -1516,6 +1766,7 @@ fn gen_list(n: int, expect: int) -> int {
     sz = size_of(elem)
     lp = tmp()
     em("{lp} = call ptr @bq_list_new(i32 {sz})")
+    em("call void @bq_list_kind(ptr {lp}, i32 {share_kind(elem)})")
     slot = tmp()
     em("{slot} = alloca {ll_store(elem)}")
     mut i = 0
@@ -1523,8 +1774,12 @@ fn gen_list(n: int, expect: int) -> int {
         v = coerce(vals[i], types[i], elem, n)
         em("store {ll_store(elem)} {v}, ptr {slot}")
         em("call void @bq_list_push(ptr {lp}, ptr {slot})")
+        if owns[i] == 1 && shared(elem) {
+            release_ptr(v)
+        }
         i = i + 1
     }
+    owned()
     setv(lt, lp)
     return lt
 }
@@ -1535,6 +1790,7 @@ fn gen_fill(n: int, expect: int) -> int {
         elem = targ(expect, 0)
     }
     gen_expr(NA[n], elem)
+    fill_own = OWN[0]
     if TYK[expect] != K_LIST {
         elem = GT[0]
     }
@@ -1545,6 +1801,7 @@ fn gen_fill(n: int, expect: int) -> int {
     sz = size_of(elem)
     lp = tmp()
     em("{lp} = call ptr @bq_list_new(i32 {sz})")
+    em("call void @bq_list_kind(ptr {lp}, i32 {share_kind(elem)})")
     slot = tmp()
     em("{slot} = alloca {ll_store(elem)}")
     em("store {ll_store(elem)} {ev}, ptr {slot}")
@@ -1568,6 +1825,10 @@ fn gen_fill(n: int, expect: int) -> int {
     em("store i32 {nxt}, ptr {idx}")
     term("br label %{head}")
     label(done)
+    if fill_own == 1 && shared(elem) {
+        release_ptr(ev)
+    }
+    owned()
     setv(lt, lp)
     return lt
 }
@@ -1618,6 +1879,7 @@ fn gen_map(n: int, expect: int) -> int {
     sz = size_of(vt)
     mp = tmp()
     em("{mp} = call ptr @bq_map_new(i32 {kind}, i32 {sz})")
+    em("call void @bq_map_kind(ptr {mp}, i32 {share_kind(vt)})")
     slot = tmp()
     em("{slot} = alloca {ll_store(vt)}")
     mut i = 0
@@ -1636,6 +1898,7 @@ fn gen_map(n: int, expect: int) -> int {
         }
         i = i + 1
     }
+    owned()
     setv(mt, mp)
     return mt
 }
@@ -1659,7 +1922,17 @@ fn gen_block(n: int, expect: int) -> int {
         }
         s = NX[s]
     }
+    mut last_own = OWN[0]
+    if shared(last_t) && OWN[0] == 0 && len(last_v) > 0 {
+        retain_ptr(last_v)
+        last_own = 1
+    }
     scope_pop()
+    if last_own == 1 {
+        owned()
+    } else {
+        borrowed()
+    }
     setv(last_t, last_v)
     return last_t
 }
@@ -1854,6 +2127,7 @@ fn scope_pop_keep() {
     L_MUT.truncate(i + 1)
     L_DEPTH.truncate(i + 1)
     L_MOVED.truncate(i + 1)
+    L_PARAM.truncate(i + 1)
     DEFERS.truncate(DEFERS.len() - 1)
     GS[2] = GS[2] - 1
 }
@@ -1869,6 +2143,7 @@ fn drop_to(depth: int) {
     L_MUT.truncate(i + 1)
     L_DEPTH.truncate(i + 1)
     L_MOVED.truncate(i + 1)
+    L_PARAM.truncate(i + 1)
 }
 
 fn pattern_is_wild(p: int) -> bool {
@@ -2447,6 +2722,11 @@ fn gen_print(n: int, name: text) -> int {
             em("call void @bq_write(ptr {ir_str(" ")}, i32 {err})")
         }
         em("call void @bq_write(ptr {piece}, i32 {err})")
+        if GT[0] != TY_TEXT {
+            release_ptr(piece)
+        } else {
+            drop_owned(TY_TEXT, piece)
+        }
         first = 0
         a = NX[a]
     }
@@ -2623,6 +2903,11 @@ fn gen_direct(n: int, d: int, expect: int) -> int {
     }
     r = tmp()
     em("{r} = {call}")
+    if shared(ret) {
+        owned()
+    } else {
+        borrowed()
+    }
     setv(ret, r)
     return ret
 }
@@ -2843,6 +3128,9 @@ fn gen_indirect(n: int, ft: int, fv: text) -> int {
     }
     r = tmp()
     em("{r} = {call}")
+    if shared(ret) {
+        owned()
+    }
     setv(ret, r)
     return ret
 }
@@ -2881,6 +3169,11 @@ fn gen_method(n: int, field: int, expect: int) -> int {
     rv = GV[0]
     if name == "to_text" {
         s = show_value(rv, rt, "", n)
+        if rt == TY_TEXT {
+            borrowed()
+        } else {
+            owned()
+        }
         setv(TY_TEXT, s)
         return TY_TEXT
     }
@@ -2919,6 +3212,7 @@ fn gen_method(n: int, field: int, expect: int) -> int {
             em("{slot} = alloca {ll_store(elem)}")
             em("store {ll_store(elem)} {v}, ptr {slot}")
             em("call void @bq_list_push(ptr {rv}, ptr {slot})")
+            drop_owned(elem, v)
         }
         setv(TY_VOID, "")
         return TY_VOID
@@ -2998,6 +3292,7 @@ fn gen_method(n: int, field: int, expect: int) -> int {
         sep = coerce(GV[0], GT[0], TY_TEXT, NB[n])
         r = tmp()
         em("{r} = call ptr @bq_list_join(ptr {rv}, ptr {sep})")
+        owned()
         setv(TY_TEXT, r)
         return TY_TEXT
     }
@@ -3035,6 +3330,11 @@ fn gen_method(n: int, field: int, expect: int) -> int {
         em("{b} = icmp ne i32 {ok}, 0")
         setv(TY_BOOL, b)
         return TY_BOOL
+    }
+    if name == "close" && TYK[rt] == K_CHAN {
+        em("call void @bq_chan_close(ptr {rv})")
+        setv(TY_VOID, "")
+        return TY_VOID
     }
     if name == "recv" && TYK[rt] == K_CHAN {
         elem = targ(rt, 0)
@@ -3144,6 +3444,7 @@ fn text_bytes_call(rv: text) -> int {
     term("br label %{head}")
     label(done)
     t = mk_type(K_LIST, 0, [TY_U8])
+    owned()
     setv(t, lp)
     return t
 }
@@ -3220,6 +3521,9 @@ fn call_method(n: int, md: int, rt: int, rv: text, recv: int) -> int {
     }
     r = tmp()
     em("{r} = {call}")
+    if shared(ret) {
+        owned()
+    }
     setv(ret, r)
     return ret
 }
@@ -3247,6 +3551,9 @@ fn ufcs(n: int, d: int, rt: int, rv: text) -> int {
     }
     r = tmp()
     em("{r} = {call}")
+    if shared(ret) {
+        owned()
+    }
     setv(ret, r)
     return ret
 }
@@ -3263,6 +3570,8 @@ fn gen_type_expr(n: int, expect: int) -> int {
         sz = size_of(targ(t, 0))
         p = tmp()
         em("{p} = call ptr @bq_list_new(i32 {sz})")
+        em("call void @bq_list_kind(ptr {p}, i32 {share_kind(targ(t, 0))})")
+        owned()
         setv(t, p)
         return t
     }
@@ -3465,10 +3774,12 @@ pub fn gen_stmt(n: int) {
     }
     if kd == S_EXPR {
         gen_expr(NA[n], 0)
+        drop_owned(GT[0], GV[0])
         return
     }
     if kd == E_BLOCK {
         gen_block(n, 0)
+        drop_owned(GT[0], GV[0])
         return
     }
 }
@@ -3479,6 +3790,27 @@ fn run_defers_to(depth: int) {
         run_defers(d)
         d = d - 1
     }
+}
+
+fn drop_all_locals() {
+    mut d = GS[2]
+    while d > 0 {
+        drop_locals(d)
+        d = d - 1
+    }
+}
+
+fn hold_struct(t: int, v: text) -> text {
+    if TYK[t] != K_STRUCT {
+        return v
+    }
+    slot = tmp()
+    em("{slot} = alloca {ll_store(t)}")
+    em("store {ll_store(t)} {v}, ptr {slot}")
+    walk_shared(t, slot, 1)
+    held = tmp()
+    em("{held} = load {ll_store(t)}, ptr {slot}")
+    return held
 }
 
 fn gen_let(n: int) {
@@ -3517,7 +3849,14 @@ fn gen_let(n: int) {
     mut is_mut = NC[n]
     p = local_add(NS[n], t, is_mut)
     if t != TY_VOID && t != TY_NEVER {
+        if shared(t) && OWN[0] == 0 {
+            retain_ptr(GV[0])
+        }
         em("store {ll_store(t)} {GV[0]}, ptr {p}")
+        if TYK[t] == K_STRUCT {
+            walk_shared(t, p, 1)
+        }
+        OWN[0] = 0
     }
 }
 
@@ -3534,6 +3873,9 @@ fn gen_assign(n: int) {
             }
             p = local_add(NS[NA[n]], t, 0)
             if t != TY_VOID {
+                if shared(t) && OWN[0] == 0 {
+                    retain_ptr(GV[0])
+                }
                 em("store {ll_store(t)} {GV[0]}, ptr {p}")
             }
             return
@@ -3579,7 +3921,32 @@ fn gen_assign(n: int) {
         if place_on_list() {
             ptr = GP[0]
         }
-        em("store {ll_store(pt)} {v}, ptr {ptr}")
+        if NK[NA[n]] == E_NAME && shared(pt) {
+            prev = tmp()
+            em("{prev} = load ptr, ptr {ptr}")
+            if OWN[0] == 0 {
+                retain_ptr(v)
+            }
+            em("store {ll_store(pt)} {v}, ptr {ptr}")
+            release_ptr(prev)
+        } elif NK[NA[n]] == E_NAME && TYK[pt] == K_STRUCT {
+            walk_shared(pt, ptr, 0)
+            em("store {ll_store(pt)} {v}, ptr {ptr}")
+            walk_shared(pt, ptr, 1)
+        } else {
+            if is_map == 0 && shared(pt) {
+                prev = tmp()
+                em("{prev} = load ptr, ptr {ptr}")
+                retain_ptr(v)
+                em("store {ll_store(pt)} {v}, ptr {ptr}")
+                release_ptr(prev)
+                if OWN[0] == 1 {
+                    release_ptr(v)
+                }
+            } else {
+                em("store {ll_store(pt)} {v}, ptr {ptr}")
+            }
+        }
     } else {
         cur = tmp()
         em("{cur} = load {ll_store(pt)}, ptr {ptr}")
@@ -3589,6 +3956,10 @@ fn gen_assign(n: int) {
         r = tmp()
         if pt == TY_TEXT && op == "+" {
             em("{r} = call ptr @bq_concat(ptr {cur}, ptr {rv})")
+            if OWN[0] == 1 {
+                release_ptr(rv)
+            }
+            owned()
         } else {
             em("{r} = {arith(op, pt)} {ll(pt)} {cur}, {rv}")
         }
@@ -3665,7 +4036,12 @@ fn gen_return(n: int) {
     } else {
         v = coerce(v, t, ret, NA[n])
     }
+    if shared(ret) && OWN[0] == 0 {
+        retain_ptr(v)
+    }
+    v = hold_struct(ret, v)
     run_defers_to(0)
+    drop_all_locals()
     term("ret {ll(ret)} {v}")
 }
 
@@ -3851,6 +4227,11 @@ fn global_type(d: int) -> int {
 }
 
 fn emit_runtime_decls() {
+    DECL.push("declare void @bq_retain(ptr)")
+    DECL.push("declare void @bq_release(ptr)")
+    DECL.push("declare void @bq_list_kind(ptr, i32)")
+    DECL.push("declare void @bq_map_kind(ptr, i32)")
+    DECL.push("declare void @bq_chan_close(ptr)")
     DECL.push("declare ptr @bq_concat(ptr, ptr)")
     DECL.push("declare ptr @bq_list_join(ptr, ptr)")
     DECL.push("declare i32 @bq_text_len(ptr)")
@@ -3863,6 +4244,30 @@ fn emit_runtime_decls() {
     DECL.push("declare ptr @bq_char_text(i32)")
     DECL.push("declare void @bq_write(ptr, i32)")
     DECL.push("declare void @bq_panic(ptr, ptr, i32)")
+    DECL.push("declare \{ i8, i1 \} @llvm.sadd.with.overflow.i8(i8, i8)")
+    DECL.push("declare \{ i16, i1 \} @llvm.sadd.with.overflow.i16(i16, i16)")
+    DECL.push("declare \{ i32, i1 \} @llvm.sadd.with.overflow.i32(i32, i32)")
+    DECL.push("declare \{ i64, i1 \} @llvm.sadd.with.overflow.i64(i64, i64)")
+    DECL.push("declare \{ i8, i1 \} @llvm.uadd.with.overflow.i8(i8, i8)")
+    DECL.push("declare \{ i16, i1 \} @llvm.uadd.with.overflow.i16(i16, i16)")
+    DECL.push("declare \{ i32, i1 \} @llvm.uadd.with.overflow.i32(i32, i32)")
+    DECL.push("declare \{ i64, i1 \} @llvm.uadd.with.overflow.i64(i64, i64)")
+    DECL.push("declare \{ i8, i1 \} @llvm.ssub.with.overflow.i8(i8, i8)")
+    DECL.push("declare \{ i16, i1 \} @llvm.ssub.with.overflow.i16(i16, i16)")
+    DECL.push("declare \{ i32, i1 \} @llvm.ssub.with.overflow.i32(i32, i32)")
+    DECL.push("declare \{ i64, i1 \} @llvm.ssub.with.overflow.i64(i64, i64)")
+    DECL.push("declare \{ i8, i1 \} @llvm.usub.with.overflow.i8(i8, i8)")
+    DECL.push("declare \{ i16, i1 \} @llvm.usub.with.overflow.i16(i16, i16)")
+    DECL.push("declare \{ i32, i1 \} @llvm.usub.with.overflow.i32(i32, i32)")
+    DECL.push("declare \{ i64, i1 \} @llvm.usub.with.overflow.i64(i64, i64)")
+    DECL.push("declare \{ i8, i1 \} @llvm.smul.with.overflow.i8(i8, i8)")
+    DECL.push("declare \{ i16, i1 \} @llvm.smul.with.overflow.i16(i16, i16)")
+    DECL.push("declare \{ i32, i1 \} @llvm.smul.with.overflow.i32(i32, i32)")
+    DECL.push("declare \{ i64, i1 \} @llvm.smul.with.overflow.i64(i64, i64)")
+    DECL.push("declare \{ i8, i1 \} @llvm.umul.with.overflow.i8(i8, i8)")
+    DECL.push("declare \{ i16, i1 \} @llvm.umul.with.overflow.i16(i16, i16)")
+    DECL.push("declare \{ i32, i1 \} @llvm.umul.with.overflow.i32(i32, i32)")
+    DECL.push("declare \{ i64, i1 \} @llvm.umul.with.overflow.i64(i64, i64)")
     DECL.push("declare ptr @bq_list_new(i32)")
     DECL.push("declare void @bq_list_push(ptr, ptr)")
     DECL.push("declare ptr @bq_list_at(ptr, i32, ptr, i32)")
@@ -4069,9 +4474,11 @@ fn emit_fn(d: int, args: List[int], sym: text) {
             # pointer in SELF_PTR and store back at return. Simpler: make the
             # local's storage the caller pointer itself.
             L_PTR[L_PTR.len() - 1] = "%a{i}"
+            L_PARAM[L_PARAM.len() - 1] = 1
         } elif NC[p] == 1 || NC[p] == 2 {
             pt = resolve(NA[p], item_mod(d))
             ptr = local_add(NS[p], mk_type(K_PTR, 1, [pt]), 1)
+            L_PARAM[L_PARAM.len() - 1] = 1
             em("store ptr %a{i}, ptr {ptr}")
         } else {
             pt = resolve(NA[p], item_mod(d))
@@ -4080,7 +4487,14 @@ fn emit_fn(d: int, args: List[int], sym: text) {
                 writable = 1
             }
             ptr = local_add(NS[p], pt, writable)
+            L_PARAM[L_PARAM.len() - 1] = 1
+            if shared(pt) {
+                retain_ptr("%a{i}")
+            }
             em("store {ll_store(pt)} %a{i}, ptr {ptr}")
+            if TYK[pt] == K_STRUCT {
+                walk_shared(pt, ptr, 1)
+            }
         }
         i = i + 1
         p = NX[p]
@@ -4108,6 +4522,7 @@ fn emit_fn(d: int, args: List[int], sym: text) {
                 } else {
                     v = coerce(v, bt, ret, d)
                 }
+                v = hold_struct(ret, v)
                 term("ret {ll(ret)} {v}")
             }
         } else {

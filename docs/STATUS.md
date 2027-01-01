@@ -56,14 +56,15 @@ Orbit rewrites wrapping `sum = sum * 3 + i` to affine matrix doubling (O(log n) 
 
 ## Self-host (honest)
 
-The **compiler** is written in Buraaq. A clone with clang links `compiler-buraaq/boot/stage0.ll` together with `stdlib/runtime/bq_core.c` and the other runtime sources, then rebuilds the compiler. Stage1 and stage2 IR of that compiler match. Heap text and lists are not freed automatically. Chip packs currently run on the host emulator described in [CHIPS.md](CHIPS.md); they do not flash a board. Proof: [BOOTSTRAP.md](BOOTSTRAP.md#prove-the-chain).
+The **compiler** is written in Buraaq. A clone with clang links `compiler-buraaq/boot/stage0.ll` together with `stdlib/runtime/bq_core.c` and the other runtime sources, then rebuilds the compiler. Stage1 and stage2 IR of that compiler match. Heap text, lists, and maps are reference-counted when they are stored, but a local is not released when its scope ends. Chip packs currently run on the host emulator described in [CHIPS.md](CHIPS.md); they do not flash a board. Proof: [BOOTSTRAP.md](BOOTSTRAP.md#prove-the-chain).
+
+The rebuilt CLI runs `build`, `run`, `check`, `test`, `new`, `doctor`, `chips`, `fmt`, `lsp`, `script`, `-e`, a line shell, `add`, `fetch`, `index`, `pack`, `launch`, `ship`, and `dock`. `--strict` stops on integer overflow. Without `--strict`, integer overflow wraps. A decimal literal that does not fit in `i32` is an `i64`. On Linux, `build` links OpenSSL when the headers are installed, and `https://` then works. `std.http.post` sends the request body.
 
 ## Still hardening
 
 - Gate D 7-day fuzz elapsed time (deferred from the public 1.0.0 tag)
 - Hosted index at packages.buraaq.dev (in-tree `packages/` already resolves)
-- POSIX HTTPS with OpenSSL as the default path (WinINet already works; guest `build_auto` already passes `-lssl -lcrypto`)
-- Channel cancel (send/recv and spawn are real OS primitives)
+- Heap locals are not freed at scope exit
 - Generic constraints past the four copies; tagged `Result`
 - Guest `land` / `up` / `ship --status` / `ship --stop` / `dock --bind` are thinner than [SHIP.md](SHIP.md) (pack, launch, `ship HOST`, `dock` / `dock --public` are the guest path)
 

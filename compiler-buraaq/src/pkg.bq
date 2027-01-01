@@ -1,27 +1,25 @@
-# Registry client: fetch a package from a URL or file:// tree into .buraaq/cache
-use std.fs.exists
-use std.fs.mkdir
-use std.fs.read
-use std.fs.write
-use std.io.eprintln
-use std.io.println
+# Registry client: fetch a package from a URL or file tree into .buraaq/cache
+module pkg
+
+use std.fs.{exists, mkdir, read, write}
+use std.io.{eprintln, println}
 use std.os.getenv
-use std.text.byte
-use std.text.char_of
-use std.text.concat
-use std.text.eq
-use std.text.len
-use std.text.slice
+use std.text.{char_of, len, slice}
 
 extern c {
     fn buraaq_index_run(root: c.text) -> int
+    fn buraaq_http_get_body(url: c.text) -> c.text
+}
+
+fn call(url: text) -> text {
+    return unsafe { buraaq_http_get_body(url.to_c()) }
 }
 
 fn pkg_join(a: text, b: text) -> text {
     if len(a) == 0 {
         return b
     }
-    concat(a, concat("/", b))
+    return a + "/" + b
 }
 
 fn registry_base() -> text {
@@ -29,7 +27,7 @@ fn registry_base() -> text {
     if len(r) > 0 {
         return r
     }
-    "https://packages.buraaq.dev"
+    return "https://packages.buraaq.dev"
 }
 
 pub fn cmd_fetch(url: text, dest: text) -> int {
@@ -37,41 +35,51 @@ pub fn cmd_fetch(url: text, dest: text) -> int {
         eprintln("buraaq fetch URL [DEST]")
         return 1
     }
-    body = call(url)
+    mut body = ""
+    if len(url) > 7 && slice(url, 0, 7) == "file://" {
+        body = read(slice(url, 7, len(url)))
+    } elif exists(url) {
+        body = read(url)
+    } else {
+        body = call(url)
+    }
     if len(body) == 0 {
-        eprintln(concat("buraaq fetch: empty ", url))
+        eprintln("buraaq fetch: empty {url}")
         return 1
     }
-    out = dest
+    mut out = dest
     if len(out) == 0 {
         out = "pkg.bq"
     }
-    write(out, body)
-    println(concat("fetched ", out))
-    0
+    if !write(out, body) {
+        eprintln("buraaq fetch: cannot write {out}")
+        return 1
+    }
+    println("fetched {out}")
+    return 0
 }
 
 fn json_str_field(raw: text, name: text) -> text {
-    q = char_of(34)
-    key = concat(q, concat(name, concat(q, ":")))
+    quote = char_of(34)
+    key = quote + name + quote + ":"
     n = len(raw)
     kn = len(key)
-    i = 0
+    mut i = 0
     while i + kn < n {
-        if eq(slice(raw, i, i + kn), key) {
-            j = i + kn
+        if slice(raw, i, i + kn) == key {
+            mut j = i + kn
             while j < n {
-                if byte(raw, j) == 32 {
+                if int(raw.bytes()[j]) == 32 {
                     j = j + 1
                 } else {
                     break
                 }
             }
-            if byte(raw, j) == 34 {
+            if j < n && int(raw.bytes()[j]) == 34 {
                 j = j + 1
-                k = j
+                mut k = j
                 while k < n {
-                    if byte(raw, k) == 34 {
+                    if int(raw.bytes()[k]) == 34 {
                         return slice(raw, j, k)
                     }
                     k = k + 1
@@ -81,30 +89,28 @@ fn json_str_field(raw: text, name: text) -> text {
         }
         i = i + 1
     }
-    ""
+    return ""
 }
 
 fn index_lookup(base: text, name: text) -> text {
-    raw = ""
-    if eq(base, "packages") {
-        if exists("packages/index.json") {
-            raw = read("packages/index.json")
-        }
+    mut raw = ""
+    if base == "packages" && exists("packages/index.json") {
+        raw = read("packages/index.json")
     }
     if len(raw) == 0 {
-        raw = call(concat(base, "/index.json"))
+        raw = call(base + "/index.json")
     }
     if len(raw) == 0 {
         return ""
     }
-    json_str_field(raw, name)
+    return json_str_field(raw, name)
 }
 
 fn pkg_url(base: text, name: text, ver: text) -> text {
-    if eq(base, "packages") {
-        return concat("packages/", concat(name, concat("/", concat(ver, "/pkg.bq"))))
+    if base == "packages" {
+        return "packages/" + name + "/" + ver + "/pkg.bq"
     }
-    concat(base, concat("/", concat(name, concat("/", concat(ver, "/pkg.bq")))))
+    return base + "/" + name + "/" + ver + "/pkg.bq"
 }
 
 pub fn cmd_add(name: text, src: text) -> int {
@@ -112,13 +118,11 @@ pub fn cmd_add(name: text, src: text) -> int {
         eprintln("buraaq add NAME [--from URL]")
         return 1
     }
-    url = src
-    local_pkg = ""
+    mut url = src
+    mut local_pkg = ""
     if len(url) == 0 {
-        base = "packages"
-        if exists("packages/index.json") {
-            done = 1
-        } else {
+        mut base = "packages"
+        if !exists("packages/index.json") {
             base = registry_base()
         }
         ver = index_lookup(base, name)
@@ -130,7 +134,7 @@ pub fn cmd_add(name: text, src: text) -> int {
                 url = cand
             }
         } else {
-            url = concat(registry_base(), concat("/", concat(name, "/latest/pkg.bq")))
+            url = registry_base() + "/" + name + "/latest/pkg.bq"
         }
     }
     mkdir(".buraaq")
@@ -141,10 +145,13 @@ pub fn cmd_add(name: text, src: text) -> int {
     if len(local_pkg) > 0 {
         body = read(local_pkg)
         if len(body) == 0 {
-            eprintln(concat("buraaq add: empty ", local_pkg))
+            eprintln("buraaq add: empty {local_pkg}")
             return 1
         }
-        write(dest, body)
+        if !write(dest, body) {
+            eprintln("buraaq add: cannot write {dest}")
+            return 1
+        }
         url = local_pkg
     } else {
         code = cmd_fetch(url, dest)
@@ -152,16 +159,16 @@ pub fn cmd_add(name: text, src: text) -> int {
             return code
         }
     }
-    lock = concat("name = ", concat(name, concat("\nsource = ", concat(url, "\n"))))
+    lock = "name = " + name + "\nsource = " + url + "\n"
     write(pkg_join(dest_dir, "buraaq.lock"), lock)
-    println(concat("added ", name))
-    0
+    println("added {name}")
+    return 0
 }
 
 pub fn cmd_index(root: text) -> int {
-    dir = root
+    mut dir = root
     if len(dir) == 0 {
         dir = "packages"
     }
-    buraaq_index_run(dir)
+    return unsafe { buraaq_index_run(dir.to_c()) }
 }
