@@ -2,7 +2,7 @@
 
 Buraaq provides **Rust-grade memory safety without lifetime syntax**. Safety is enforced through a layered compile-time analysis pipeline that combines ownership tracking, region-based borrow checking, and Guarded Flow Analysis (GFA) on MIR.
 
-**Guest today:** do not write `give x = …` — `give` is reserved and is loaded as a variable. Ordinary `x = …` is the binding.
+**Guest today:** do not write `give x = …` — `give` is reserved and is loaded as a variable. Ordinary `x = …` is the binding. Heap locals are reference-counted when stored, and they are not freed when the scope ends.
 
 ---
 

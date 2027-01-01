@@ -38,7 +38,7 @@ buraaq pack
 buraaq fetch file:///path/pkg.bq
 buraaq add hello
 buraaq index
-buraaq debug src/main.bq
+buraaq check src/main.bq
 buraaq -e "println(40+2)"
 ```
 

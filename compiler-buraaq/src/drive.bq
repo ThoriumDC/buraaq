@@ -9,7 +9,7 @@ use std.os.{arg, args, exit, getenv}
 use std.io.{eprintln, println, read_line}
 use ship.{pack_built, cmd_launch, cmd_ship_put, cmd_dock}
 use std.process.{argv_new, argv_push, argv_run, argv_free}
-use std.text.{slice, len}
+use std.text.{slice, len, contains}
 use fmt.cmd_fmt
 use lsp.cmd_lsp
 use pkg.{cmd_add, cmd_fetch, cmd_index}
@@ -495,7 +495,11 @@ pub fn dispatch() -> int {
             eprintln("buraaq -e SNIPPET")
             return 2
         }
-        if !write(".buraaq-eval.bq", snippet + "\n") {
+        mut src = snippet + "\n"
+        if !contains(snippet, "fn main") {
+            src = "fn main() \{\n    " + snippet + "\n\}\n"
+        }
+        if !write(".buraaq-eval.bq", src) {
             eprintln("cannot write .buraaq-eval.bq")
             return 1
         }

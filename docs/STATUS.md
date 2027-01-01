@@ -18,7 +18,7 @@ Do not print `BURAAQ 1.0 RELEASE GATES: PASS` until A–J all pass, including a 
 - Ship `.bur` / Dock `:7422` / Land kits (`aws`, `azure`, `gcp`, `hetzner`, `bare`)
 - Compiler frontend in Buraaq: lexer, parser, names, MIR, LLVM text (M3–M10)
 - Install copies packaged `dist/buraaq` + clang sidecar
-- Self-hosted CLI: shell / `-e` / `script` / `run` / `build` / `test` / `doctor` / `fmt` / `lsp` / `pack` / `ship` / `dock` / `fetch` / `add` / `index` / `debug`
+- Self-hosted CLI: shell / `-e` / `script` / `run` / `build` / `test` / `doctor` / `fmt` / `lsp` / `pack` / `ship` / `dock` / `fetch` / `add` / `index` / `chips`
 - Guest generics emit int, text, float, and per-call-site struct copies (`min` / `min__text` / `min__float` / `min__Pair`); `a.lt(b)` is icmp / `buraaq_text_lt` / fcmp / `Type_lt`
 - Dock is a live accept loop on `:7422` (`GET /v1/health`, `PUT /v1/apps/:name`); pack / launch / ship PUT are real
 - Public package index is in-tree `packages/index.json` (`{"hello":"0.1.0"}`); `buraaq add hello` reads it, `buraaq index` serves it on `:7423`. Hosted `packages.buraaq.dev` is not required

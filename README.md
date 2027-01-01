@@ -150,7 +150,7 @@ buraaq build --release-fast
 buraaq check
 buraaq fmt src/main.bq
 buraaq add hello
-buraaq debug src/main.bq
+buraaq check src/main.bq
 ```
 
 ---
