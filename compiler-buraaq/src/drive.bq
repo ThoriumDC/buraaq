@@ -33,12 +33,23 @@ fn work_ll(src: text) -> text {
     return src + ".ll"
 }
 
+fn with_exe(path: text) -> text {
+    n = len(path)
+    if windows_host() == 0 || n == 0 {
+        return path
+    }
+    if n >= 4 && slice(path, n - 4, n) == ".exe" {
+        return path
+    }
+    return path + ".exe"
+}
+
 fn default_out(src: text) -> text {
     n = len(src)
     if n > 3 && slice(src, n - 3, n) == ".bq" {
-        return slice(src, 0, n - 3)
+        return with_exe(slice(src, 0, n - 3))
     }
-    return src + ".out"
+    return with_exe(src + ".out")
 }
 
 fn show_diags() {
@@ -201,6 +212,8 @@ pub fn cmd_build(src: text, out: text, release: int, emit_ir: int, strict: int) 
     mut dest = out
     if len(dest) == 0 {
         dest = default_out(src)
+    } else {
+        dest = with_exe(dest)
     }
     code = link_host(ll, dest, release)
     if code != 0 {

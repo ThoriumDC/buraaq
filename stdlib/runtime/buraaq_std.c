@@ -1349,13 +1349,21 @@ int32_t buraaq_process_run(int32_t h) {
                 return -1;
             }
         }
-        free(exe);
         STARTUPINFOA si;
         PROCESS_INFORMATION pi;
         memset(&si, 0, sizeof(si));
         memset(&pi, 0, sizeof(pi));
         si.cb = sizeof(si);
-        BOOL ok = CreateProcessA(NULL, cl.p, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        /* SearchPath appends .exe, so an extensionless file such as src\main is
+           reported missing. Name that file directly when it is the one on disk. */
+        char full[MAX_PATH];
+        const char *module = NULL;
+        if (!win_has_ext(exe) && win_is_file(exe)) {
+            DWORD n = GetFullPathNameA(exe, MAX_PATH, full, NULL);
+            if (n > 0 && n < MAX_PATH) module = full;
+        }
+        BOOL ok = CreateProcessA(module, cl.p, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        free(exe);
         if (!ok) {
             fprintf(stderr, "cannot start %s (%lu)\n", cl.p ? cl.p : "", (unsigned long)GetLastError());
             bq_free(cl.p);
