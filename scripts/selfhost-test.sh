@@ -4,8 +4,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GUEST_SRC="$ROOT/compiler-buraaq/src/main.bq"
 SELFTEST="$ROOT/compiler-buraaq/selftest/main.bq"
-RT="$ROOT/stdlib/runtime/buraaq_rt.c"
-STD="$ROOT/stdlib/runtime/buraaq_std.c"
+RTDIR="$ROOT/stdlib/runtime"
+RTS=(
+  "$RTDIR/bq_core.c"
+  "$RTDIR/buraaq_rt.c"
+  "$RTDIR/buraaq_std.c"
+  "$RTDIR/buraaq_board.c"
+  "$RTDIR/buraaq_grid.c"
+  "$RTDIR/buraaq_hold.c"
+  "$RTDIR/buraaq_stream.c"
+  "$RTDIR/buraaq_gfx.c"
+  "$RTDIR/buraaq_lumen.c"
+  "$RTDIR/buraaq_ai.c"
+  "$RTDIR/buraaq_flowdesk.c"
+  "$RTDIR/buraaq_server.c"
+)
+export BURAAQ_SYSROOT="$ROOT/stdlib"
 WANT="413489"
 
 clang_bin="${BURAAQ_CLANG:-}"
@@ -42,7 +56,7 @@ link_guest() {
     extra+=(-fuse-ld=lld)
   fi
   "$clang_bin" -Wno-override-module -Wno-deprecated-declarations -O0 \
-    "${extra[@]}" -o "$exe" "$ir" "$RT" "$STD" -lpthread -lm
+    "${extra[@]}" -o "$exe" "$ir" "${RTS[@]}" -lpthread -lm
   chmod +x "$exe"
 }
 
@@ -91,12 +105,12 @@ hide_rustc
 stage0="$(find_stage0)"
 echo "selfhost-test: stage0=$stage0"
 product="$work/product"
-"$stage0" llvm "$GUEST_SRC" > "$work/guest.ll"
+"$stage0" build "$GUEST_SRC" --emit-ir -o "$work/guest.ll"
 link_guest "$work/guest.ll" "$product"
 
 assert_selftest "$product" "product"
 
-"$product" llvm "$GUEST_SRC" > "$work/guest2.ll"
+"$product" build "$GUEST_SRC" --emit-ir -o "$work/guest2.ll"
 link_guest "$work/guest2.ll" "$work/stage1"
 assert_selftest "$work/stage1" "stage1"
 

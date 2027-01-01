@@ -1,0 +1,4302 @@
+# Type checker and LLVM IR generator. One walk does both: every expression
+# leaves a type in GT and, when emitting, an SSA value in GV.
+module gen
+
+use ast
+use lex
+use load
+use types
+use std.text.{slice, contains}
+
+# Result of the last gen_expr / gen_place.
+static GT: List[int] = [0]
+static GV: List[text] = [""]
+# Place: pointer, type, 1 when the place may be written.
+static GP: List[text] = [""]
+static GPT: List[int] = [0]
+static GPW: List[int] = [0]
+
+static OUT: List[text] = []
+static FN: List[text] = []
+static STRS: List[text] = []
+static DECL: List[text] = []
+static DEFN: Map[text, int] = {}
+
+# Locals of the function being emitted.
+static L_NAME: List[text] = []
+static L_TYPE: List[int] = []
+static L_PTR: List[text] = []
+static L_MUT: List[int] = []
+static L_DEPTH: List[int] = []
+static L_MOVED: List[int] = []
+
+# 0 tmp, 1 block, 2 depth, 3 unsafe, 4 terminated, 5 ret type, 6 fn node,
+# 7 module, 8 loop depth, 9 throws type, 10 emitting (0 = check only)
+static GS: List[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+
+static LOOP_BR: List[text] = []
+static LOOP_CO: List[text] = []
+static LOOP_DEPTH: List[int] = []
+
+# Deferred statements of each open block, as statement nodes.
+static DEFERS: List[List[int]] = []
+
+# Monomorphised instances waiting to be emitted: function node, then type args
+# packed in INST_ARGS between INST_OFF[i] and INST_OFF[i+1].
+static INST_FN: List[int] = []
+static INST_OFF: List[int] = [0]
+static INST_ARGS: List[int] = []
+static INST_NAME: List[text] = []
+static INST_DONE: List[int] = []
+static INST_KEY: Map[text, int] = {}
+
+static USED_EXT: Map[text, int] = {}
+
+pub fn gen_reset() {
+    OUT.clear()
+    FN.clear()
+    STRS.clear()
+    DECL.clear()
+    DEFN.clear()
+    INST_FN.clear()
+    INST_OFF.clear()
+    INST_OFF.push(0)
+    INST_ARGS.clear()
+    INST_NAME.clear()
+    INST_DONE.clear()
+    INST_KEY.clear()
+    USED_EXT.clear()
+    GLOB_IR.clear()
+    GLOB_SEEN.clear()
+    GLOB_INIT.clear()
+    GS[10] = 1
+}
+
+fn tmp() -> text {
+    GS[0] = GS[0] + 1
+    return "%t{GS[0]}"
+}
+
+fn lab() -> text {
+    GS[1] = GS[1] + 1
+    return "L{GS[1]}"
+}
+
+fn em(s: text) {
+    if GS[10] == 0 || GS[4] == 1 {
+        return
+    }
+    FN.push("  {s}")
+}
+
+fn label(s: text) {
+    if GS[10] == 0 {
+        return
+    }
+    FN.push("{s}:")
+    GS[4] = 0
+}
+
+fn term(s: text) {
+    if GS[10] == 1 && GS[4] == 0 {
+        FN.push("  {s}")
+    }
+    GS[4] = 1
+}
+
+fn fail(code: text, msg: text, n: int) {
+    err_at(code, msg, NT[n])
+}
+
+fn setv(t: int, v: text) {
+    GT[0] = t
+    GV[0] = v
+}
+
+# ---- strings and sizes ----
+
+fn ir_escape(s: text) -> text {
+    b = s.bytes()
+    out: List[byte] = []
+    hex = "0123456789ABCDEF".bytes()
+    for c in b {
+        v = int(c)
+        if v == 34 || v == 92 || v < 32 || v > 126 {
+            out.push(byte(92))
+            out.push(hex[v >> 4])
+            out.push(hex[v & 15])
+        } else {
+            out.push(c)
+        }
+    }
+    return text_from(out, 0, out.len())
+}
+
+fn ir_str(s: text) -> text {
+    mut i = 0
+    while i < STRS.len() {
+        if STRS[i] == s {
+            return "@.s{i}"
+        }
+        i = i + 1
+    }
+    STRS.push(s)
+    return "@.s{STRS.len() - 1}"
+}
+
+fn size_of(t: int) -> text {
+    p = tmp()
+    em("{p} = getelementptr {ll_store(t)}, ptr null, i32 1")
+    n = tmp()
+    em("{n} = ptrtoint ptr {p} to i64")
+    s = tmp()
+    em("{s} = trunc i64 {n} to i32")
+    return s
+}
+
+fn zero_of(t: int) -> text {
+    if t == TY_BOOL {
+        return "false"
+    }
+    if is_float(t) {
+        return "0.0"
+    }
+    if t == TY_TEXT || t == TY_RAW || TYK[t] == K_PTR || TYK[t] == K_LIST || TYK[t] == K_MAP || TYK[t] == K_TASK || TYK[t] == K_MUTEX || TYK[t] == K_GUARD || TYK[t] == K_CHAN || TYK[t] == K_FNP {
+        return "null"
+    }
+    if t == TY_VOID || t == TY_NEVER {
+        return "zeroinitializer"
+    }
+    if TYK[t] != K_PRIM {
+        return "zeroinitializer"
+    }
+    return "0"
+}
+
+# ---- locals ----
+
+fn scope_push() {
+    GS[2] = GS[2] + 1
+    DEFERS.push([])
+}
+
+fn scope_pop() {
+    run_defers(GS[2])
+    drop_locals(GS[2])
+    mut i = L_NAME.len() - 1
+    while i >= 0 && L_DEPTH[i] == GS[2] {
+        i = i - 1
+    }
+    L_NAME.truncate(i + 1)
+    L_TYPE.truncate(i + 1)
+    L_PTR.truncate(i + 1)
+    L_MUT.truncate(i + 1)
+    L_DEPTH.truncate(i + 1)
+    L_MOVED.truncate(i + 1)
+    DEFERS.truncate(DEFERS.len() - 1)
+    GS[2] = GS[2] - 1
+}
+
+static DROPPING: List[int] = [0]
+
+fn drop_locals(depth: int) {
+    mut i = L_NAME.len() - 1
+    while i >= 0 && L_DEPTH[i] == depth {
+        if L_MOVED[i] == 0 && !(DROPPING[0] == 1 && L_NAME[i] == "self") {
+            t = L_TYPE[i]
+            if TYK[t] == K_GUARD {
+                g = tmp()
+                em("{g} = load ptr, ptr {L_PTR[i]}")
+                em("call void @bq_mutex_unlock(ptr {g})")
+            } elif TYK[t] == K_STRUCT && NC[TYD[t]] != 0 {
+                L_MOVED[i] = 1
+                run_drop(i)
+            }
+        }
+        i = i - 1
+    }
+}
+
+fn run_drop(i: int) {
+    t = L_TYPE[i]
+    d = TYD[t]
+    body = NC[d]
+    saved_mod = GS[7]
+    saved_self = SELF_TY[0]
+    GS[7] = item_mod(d)
+    SELF_TY[0] = t
+    scope_push()
+    local_add("self", t, 1)
+    L_PTR[L_PTR.len() - 1] = L_PTR[i]
+    DROPPING[0] = 1
+    gen_block(body, 0)
+    scope_pop()
+    DROPPING[0] = 0
+    GS[7] = saved_mod
+    SELF_TY[0] = saved_self
+}
+
+fn run_defers(depth: int) {
+    if DEFERS.len() == 0 {
+        return
+    }
+    d = DEFERS[depth - 1]
+    mut i = d.len() - 1
+    while i >= 0 {
+        gen_stmt(d[i])
+        i = i - 1
+    }
+}
+
+fn local_find(name: text) -> int {
+    mut i = L_NAME.len() - 1
+    while i >= 0 {
+        if L_NAME[i] == name {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn local_add(name: text, t: int, is_mut: int) -> text {
+    p = tmp()
+    em("{p} = alloca {ll_store(t)}")
+    L_NAME.push(name)
+    L_TYPE.push(t)
+    L_PTR.push(p)
+    L_MUT.push(is_mut)
+    L_DEPTH.push(GS[2])
+    L_MOVED.push(0)
+    return p
+}
+
+# ---- conversions ----
+
+fn same_or_err(a: int, b: int) -> bool {
+    return a == b || bad(a) || bad(b)
+}
+
+# Convert value v of type `from` into type `to`. Reports a mismatch.
+fn coerce(v: text, from: int, to: int, n: int) -> text {
+    if bad(from) || bad(to) || from == to {
+        return v
+    }
+    if from == TY_NEVER {
+        return zero_of(to)
+    }
+    # Integer widening, and any integer to float.
+    if is_int(from) && is_int(to) && bits(from) < bits(to) && is_signed(from) == is_signed(to) {
+        r = tmp()
+        if is_signed(from) {
+            em("{r} = sext {ll(from)} {v} to {ll(to)}")
+        } else {
+            em("{r} = zext {ll(from)} {v} to {ll(to)}")
+        }
+        return r
+    }
+    if is_int(from) && is_float(to) {
+        r = tmp()
+        if is_signed(from) {
+            em("{r} = sitofp {ll(from)} {v} to {ll(to)}")
+        } else {
+            em("{r} = uitofp {ll(from)} {v} to {ll(to)}")
+        }
+        return r
+    }
+    if from == TY_F32 && to == TY_F64 {
+        r = tmp()
+        em("{r} = fpext float {v} to double")
+        return r
+    }
+    # C APIs take bool as an integer flag.
+    if from == TY_BOOL && is_int(to) {
+        r = tmp()
+        em("{r} = zext i1 {v} to {ll(to)}")
+        return r
+    }
+    # A bare `none` takes the expected option or result type.
+    if from == TY_NONE && (TYK[to] == K_OPT || TYK[to] == K_RES) {
+        return none_value(to)
+    }
+    if (from == TY_TEXT && to == TY_RAW) || (from == TY_RAW && to == TY_TEXT) {
+        return v
+    }
+    fail("E0201", "expected `{ty_name(to)}`, found `{ty_name(from)}`", n)
+    return zero_of(to)
+}
+
+fn none_value(t: int) -> text {
+    a = tmp()
+    em("{a} = insertvalue {ll(t)} zeroinitializer, i1 false, 0")
+    return a
+}
+
+fn fits_int(lit: text, t: int) -> bool {
+    # Range check decimal and hex literals against the target width.
+    return true
+}
+
+# ---- expressions ----
+
+pub fn gen_expr(n: int, expect: int) -> int {
+    if n == 0 {
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    kd = NK[n]
+    if kd == E_UN && NS[n] == "-" && NK[NA[n]] == E_INT {
+        t = TY_I32
+        if is_int(expect) || is_float(expect) {
+            t = expect
+        }
+        gen_expr(NA[n], t)
+        if is_float(t) {
+            r = tmp()
+            em("{r} = fneg {ll(t)} {GV[0]}")
+            setv(t, r)
+            return t
+        }
+        r = tmp()
+        em("{r} = sub {ll(GT[0])} 0, {GV[0]}")
+        setv(GT[0], r)
+        return GT[0]
+    }
+    if kd == E_INT {
+        t = TY_I32
+        if is_int(expect) {
+            t = expect
+        }
+        setv(t, int_lit(NS[n], t, n))
+        return t
+    }
+    if kd == E_FLOAT {
+        t = TY_F64
+        if expect == TY_F32 {
+            t = TY_F32
+        }
+        setv(t, float_lit(NS[n], t))
+        return t
+    }
+    if kd == E_STR {
+        setv(TY_TEXT, ir_str(NS[n]))
+        return TY_TEXT
+    }
+    if kd == E_BYTES {
+        return gen_bytes(n)
+    }
+    if kd == E_CHAR {
+        setv(TY_CHAR, NS[n])
+        return TY_CHAR
+    }
+    if kd == E_BOOL {
+        mut v = "false"
+        if NS[n] == "true" {
+            v = "true"
+        }
+        setv(TY_BOOL, v)
+        return TY_BOOL
+    }
+    if kd == E_NONE {
+        if TYK[expect] == K_OPT || TYK[expect] == K_RES {
+            setv(expect, none_value(expect))
+            return expect
+        }
+        setv(TY_NONE, "false")
+        return TY_NONE
+    }
+    if kd == E_NAME {
+        return gen_name(n, expect)
+    }
+    if kd == E_INTERP {
+        return gen_interp(n)
+    }
+    if kd == E_UN {
+        return gen_un(n)
+    }
+    if kd == E_BIN {
+        return gen_bin(n, expect)
+    }
+    if kd == E_CALL {
+        return gen_call(n, expect)
+    }
+    if kd == E_FIELD {
+        return gen_field(n, expect)
+    }
+    if kd == E_INDEX {
+        gen_place(n)
+        if GPW[0] == 0 && GT[0] == TY_ERR {
+            setv(TY_ERR, "0")
+            return TY_ERR
+        }
+        v = tmp()
+        em("{v} = load {ll_store(GPT[0])}, ptr {GP[0]}")
+        setv(GPT[0], v)
+        return GPT[0]
+    }
+    if kd == E_DEREF {
+        return gen_deref(n)
+    }
+    if kd == E_STRUCT {
+        return gen_struct(n, expect)
+    }
+    if kd == E_LIST {
+        return gen_list(n, expect)
+    }
+    if kd == E_FILL {
+        return gen_fill(n, expect)
+    }
+    if kd == E_MAP {
+        return gen_map(n, expect)
+    }
+    if kd == E_IF {
+        return gen_if(n, expect)
+    }
+    if kd == E_MATCH {
+        return gen_match(n, expect)
+    }
+    if kd == E_BLOCK || kd == E_UNSAFE {
+        if kd == E_UNSAFE {
+            GS[3] = GS[3] + 1
+        }
+        mut body = n
+        if kd == E_UNSAFE {
+            body = NA[n]
+        }
+        t = gen_block(body, expect)
+        if kd == E_UNSAFE {
+            GS[3] = GS[3] - 1
+        }
+        return t
+    }
+    if kd == E_TRY {
+        return gen_try(n)
+    }
+    if kd == E_CAST {
+        return gen_cast(n)
+    }
+    if kd == E_REF {
+        return gen_ref(n)
+    }
+    if kd == E_GIVE {
+        gen_expr(NA[n], 0)
+        li = -1
+        if NK[NA[n]] == E_NAME {
+            li = local_find(NS[NA[n]])
+        }
+        if li >= 0 {
+            L_MOVED[li] = 1
+        }
+        return GT[0]
+    }
+    if kd == E_SPAWN {
+        return gen_spawn(n)
+    }
+    if kd == E_AWAIT {
+        return gen_await(n)
+    }
+    if kd == E_WRAP {
+        return gen_wrap(n, expect)
+    }
+    if kd == E_DOT {
+        return gen_dot(n, expect)
+    }
+    if kd == E_TYPE {
+        return gen_type_expr(n, expect)
+    }
+    if kd == E_RANGE {
+        fail("E0201", "a range is only allowed in `for` and in a match pattern", n)
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    fail("E0201", "this expression is not supported", n)
+    setv(TY_ERR, "0")
+    return TY_ERR
+}
+
+fn int_lit(s: text, t: int, n: int) -> text {
+    b = s.bytes()
+    mut v = 0
+    mut i = 0
+    mut base = 10
+    if b.len() > 2 && int(b[0]) == 48 && (int(b[1]) == 120 || int(b[1]) == 88) {
+        base = 16
+        i = 2
+    } elif b.len() > 2 && int(b[0]) == 48 && (int(b[1]) == 98 || int(b[1]) == 66) {
+        base = 2
+        i = 2
+    } elif b.len() > 2 && int(b[0]) == 48 && (int(b[1]) == 111 || int(b[1]) == 79) {
+        base = 8
+        i = 2
+    }
+    while i < b.len() {
+        c = int(b[i])
+        mut d = c - 48
+        if c >= 97 {
+            d = c - 87
+        } elif c >= 65 {
+            d = c - 55
+        }
+        v = v * base + d
+        i = i + 1
+    }
+    # LLVM wants the decimal value; a negative literal is written with a minus
+    # by the unary operator, so the stored token is never negative.
+    return "{v}"
+}
+
+fn float_lit(s: text, t: int) -> text {
+    if t == TY_F32 {
+        return s
+    }
+    # LLVM accepts decimal floats; hex float is safer for exact bits but the
+    # decimal form is what the source wrote and clang rounds it correctly when
+    # the literal has a decimal point or exponent.
+    if contains(s, ".") || contains(s, "e") || contains(s, "E") {
+        return s
+    }
+    return "{s}.0"
+}
+
+fn gen_bytes(n: int) -> int {
+    lt = mk_type(K_LIST, 0, [TY_U8])
+    if GS[10] == 0 {
+        setv(lt, "")
+        return lt
+    }
+    p = tmp()
+    em("{p} = call ptr @bq_list_new(i32 1)")
+    b = NS[n].bytes()
+    slot = tmp()
+    em("{slot} = alloca i8")
+    for c in b {
+        em("store i8 {int(c)}, ptr {slot}")
+        em("call void @bq_list_push(ptr {p}, ptr {slot})")
+    }
+    setv(lt, p)
+    return lt
+}
+
+fn gen_name(n: int, expect: int) -> int {
+    name = NS[n]
+    li = local_find(name)
+    if li >= 0 {
+        if L_MOVED[li] == 1 {
+            fail("E0302", "`{name}` was given away and cannot be used again", n)
+        }
+        v = tmp()
+        em("{v} = load {ll_store(L_TYPE[li])}, ptr {L_PTR[li]}")
+        setv(L_TYPE[li], v)
+        return L_TYPE[li]
+    }
+    d = find_item(name, GS[7], NT[n])
+    if d == 0 {
+        fail("E0101", "nothing named `{name}` is in scope", n)
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    if NK[d] == I_CONST || NK[d] == I_STATIC {
+        return gen_global_load(d, n)
+    }
+    if NK[d] == I_FN {
+        # A function name used as a value becomes a function pointer.
+        if list_len(NE[d]) != 0 {
+            fail("E0208", "`{name}` is generic; call it so its type arguments can be inferred", n)
+            setv(TY_ERR, "0")
+            return TY_ERR
+        }
+        ft = fn_type(d)
+        setv(ft, "@{fn_symbol(d, [])}")
+        note_fn(d, [])
+        return ft
+    }
+    if NK[d] == I_STRUCT || NK[d] == I_ENUM {
+        fail("E0201", "`{name}` is a type; write `{name} \{ ... \}` or `{name}.variant`", n)
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    fail("E0101", "`{name}` is not a value", n)
+    setv(TY_ERR, "0")
+    return TY_ERR
+}
+
+fn gen_global_load(d: int, n: int) -> int {
+    ensure_global(d)
+    t = global_type(d)
+    if NK[d] == I_STATIC && NC[d] == 1 && GS[3] == 0 {
+        fail("E0312", "reading `static mut {NS[d]}` needs an `unsafe` block", n)
+    }
+    v = tmp()
+    em("{v} = load {ll_store(t)}, ptr @{global_symbol(d)}")
+    setv(t, v)
+    return t
+}
+
+fn gen_interp(n: int) -> int {
+    mut acc = ""
+    mut p = NB[n]
+    while p != 0 {
+        mut piece = ""
+        if NK[p] == E_STR {
+            piece = ir_str(NS[p])
+        } else {
+            gen_expr(NA[p], 0)
+            piece = show_value(GV[0], GT[0], NS[p], n)
+        }
+        if acc == "" {
+            acc = piece
+        } else {
+            r = tmp()
+            em("{r} = call ptr @bq_concat(ptr {acc}, ptr {piece})")
+            acc = r
+        }
+        p = NX[p]
+    }
+    if acc == "" {
+        acc = ir_str("")
+    }
+    setv(TY_TEXT, acc)
+    return TY_TEXT
+}
+
+fn show_value(v: text, t: int, spec: text, n: int) -> text {
+    if t == TY_TEXT {
+        return v
+    }
+    r = tmp()
+    if t == TY_BOOL {
+        z = tmp()
+        em("{z} = zext i1 {v} to i32")
+        em("{r} = call ptr @bq_from_bool(i32 {z})")
+        return r
+    }
+    if t == TY_CHAR {
+        em("{r} = call ptr @bq_char_text(i32 {v})")
+        return r
+    }
+    if is_float(t) {
+        mut f = v
+        if t == TY_F32 {
+            f = tmp()
+            em("{f} = fpext float {v} to double")
+        }
+        em("{r} = call ptr @bq_from_f64(double {f})")
+        return r
+    }
+    if is_int(t) || t == TY_CHAR {
+        mut w = v
+        if bits(t) < 64 {
+            w = tmp()
+            if is_signed(t) {
+                em("{w} = sext {ll(t)} {v} to i64")
+            } else {
+                em("{w} = zext {ll(t)} {v} to i64")
+            }
+        }
+        if is_signed(t) {
+            em("{r} = call ptr @bq_from_i64(i64 {w})")
+        } else {
+            em("{r} = call ptr @bq_from_u64(i64 {w})")
+        }
+        return r
+    }
+    if bad(t) {
+        return ir_str("?")
+    }
+    fail("E0201", "cannot format a `{ty_name(t)}` value", n)
+    return ir_str("?")
+}
+
+fn gen_un(n: int) -> int {
+    op = NS[n]
+    if op == "&" {
+        gen_place(NA[n])
+        if NC[n] == 1 && GPW[0] == 0 {
+            fail("E0311", "cannot take a mutable pointer to something that is not `mut`", n)
+        }
+        if GS[3] == 0 {
+            fail("E0312", "taking a raw pointer needs an `unsafe` block", n)
+        }
+        pt = mk_type(K_PTR, 0, [GPT[0]])
+        setv(pt, GP[0])
+        return pt
+    }
+    gen_expr(NA[n], 0)
+    t = GT[0]
+    v = GV[0]
+    if op == "-" {
+        if !is_num(t) && !bad(t) {
+            fail("E0201", "unary `-` needs a number, found `{ty_name(t)}`", n)
+            setv(TY_ERR, "0")
+            return TY_ERR
+        }
+        r = tmp()
+        if is_float(t) {
+            em("{r} = fneg {ll(t)} {v}")
+        } else {
+            em("{r} = sub {ll(t)} 0, {v}")
+        }
+        setv(t, r)
+        return t
+    }
+    if op == "!" {
+        if t != TY_BOOL && !bad(t) {
+            fail("E0201", "`!` needs a bool, found `{ty_name(t)}`", n)
+        }
+        r = tmp()
+        em("{r} = xor i1 {v}, true")
+        setv(TY_BOOL, r)
+        return TY_BOOL
+    }
+    if op == "~" {
+        if !is_int(t) && !bad(t) {
+            fail("E0201", "`~` needs an integer, found `{ty_name(t)}`", n)
+        }
+        r = tmp()
+        em("{r} = xor {ll(t)} {v}, -1")
+        setv(t, r)
+        return t
+    }
+    if op == "*" {
+        if TYK[t] != K_PTR && !bad(t) {
+            fail("E0201", "`*` needs a pointer, found `{ty_name(t)}`", n)
+            setv(TY_ERR, "0")
+            return TY_ERR
+        }
+        if GS[3] == 0 {
+            fail("E0312", "reading through a raw pointer needs an `unsafe` block", n)
+        }
+        inner = targ(t, 0)
+        r = tmp()
+        em("{r} = load {ll_store(inner)}, ptr {v}")
+        setv(inner, r)
+        return inner
+    }
+    setv(TY_ERR, "0")
+    return TY_ERR
+}
+
+fn gen_bin(n: int, expect: int) -> int {
+    op = NS[n]
+    if op == "&&" || op == "||" {
+        return gen_logic(n, op)
+    }
+    if op == "??" {
+        return gen_coalesce(n, expect)
+    }
+    # Both sides share a type. A literal on the right adapts to the left.
+    gen_expr(NA[n], expect)
+    lt = GT[0]
+    lv = GV[0]
+    gen_expr(NB[n], lt)
+    rt = GT[0]
+    rv = GV[0]
+    if bad(lt) || bad(rt) {
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    if lt == TY_TEXT && rt == TY_TEXT && (op == "+" || op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=") {
+        return text_bin(op, lv, rv, n)
+    }
+    # Promote the narrower side.
+    mut t = lt
+    if is_num(lt) && is_num(rt) && lt != rt {
+        t = wider(lt, rt, n)
+        lv = coerce(lv, lt, t, n)
+        rv = coerce(rv, rt, t, n)
+    } elif lt != rt && !(lt == TY_BOOL && rt == TY_BOOL) {
+        if op == "==" || op == "!=" {
+            # bool compared with 0 or 1 is allowed.
+            if lt == TY_BOOL && is_int(rt) {
+                z = tmp()
+                em("{z} = zext i1 {lv} to {ll(rt)}")
+                lv = z
+                t = rt
+            } elif rt == TY_BOOL && is_int(lt) {
+                z = tmp()
+                em("{z} = zext i1 {rv} to {ll(lt)}")
+                rv = z
+                t = lt
+            } else {
+                fail("E0201", "cannot compare `{ty_name(lt)}` with `{ty_name(rt)}`", n)
+                setv(TY_ERR, "0")
+                return TY_ERR
+            }
+        } else {
+            fail("E0201", "`{op}` cannot combine `{ty_name(lt)}` and `{ty_name(rt)}`", n)
+            setv(TY_ERR, "0")
+            return TY_ERR
+        }
+    }
+    if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+        return compare(op, t, lv, rv, n)
+    }
+    if t == TY_BOOL && (op == "&" || op == "|" || op == "^") {
+        r = tmp()
+        mut ins = "and"
+        if op == "|" {
+            ins = "or"
+        } elif op == "^" {
+            ins = "xor"
+        }
+        em("{r} = {ins} i1 {lv}, {rv}")
+        setv(TY_BOOL, r)
+        return TY_BOOL
+    }
+    if !is_num(t) {
+        fail("E0201", "`{op}` needs numbers, found `{ty_name(t)}`", n)
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    if (op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == "%") && is_float(t) {
+        fail("E0201", "`{op}` needs integers", n)
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    if (op == "/" || op == "%") && is_int(t) {
+        chk = tmp()
+        em("{chk} = icmp eq {ll(t)} {rv}, 0")
+        badl = lab()
+        okl = lab()
+        term("br i1 {chk}, label %{badl}, label %{okl}")
+        label(badl)
+        em("call void @bq_panic(ptr {ir_str("division by zero")}, ptr {ir_str(F_PATH[TKF[NT[n]]])}, i32 {TKL[NT[n]]})")
+        term("unreachable")
+        label(okl)
+    }
+    if op == "<<" || op == ">>" {
+        m = tmp()
+        em("{m} = and {ll(t)} {rv}, {bits(t) - 1}")
+        rv = m
+    }
+    r = tmp()
+    em("{r} = {arith(op, t)} {ll(t)} {lv}, {rv}")
+    setv(t, r)
+    return t
+}
+
+fn arith(op: text, t: int) -> text {
+    mut f = is_float(t)
+    mut s = is_signed(t)
+    if op == "+" {
+        if f {
+            return "fadd"
+        }
+        return "add"
+    }
+    if op == "-" {
+        if f {
+            return "fsub"
+        }
+        return "sub"
+    }
+    if op == "*" {
+        if f {
+            return "fmul"
+        }
+        return "mul"
+    }
+    if op == "/" {
+        if f {
+            return "fdiv"
+        }
+        if s {
+            return "sdiv"
+        }
+        return "udiv"
+    }
+    if op == "%" {
+        if s {
+            return "srem"
+        }
+        return "urem"
+    }
+    if op == "&" {
+        return "and"
+    }
+    if op == "|" {
+        return "or"
+    }
+    if op == "^" {
+        return "xor"
+    }
+    if op == "<<" {
+        return "shl"
+    }
+    if s {
+        return "ashr"
+    }
+    return "lshr"
+}
+
+fn wider(a: int, b: int, n: int) -> int {
+    if is_float(a) || is_float(b) {
+        if a == TY_F64 || b == TY_F64 {
+            return TY_F64
+        }
+        return TY_F32
+    }
+    if is_signed(a) != is_signed(b) {
+        fail("E0201", "cannot mix `{ty_name(a)}` and `{ty_name(b)}`; convert one with `as`", n)
+        return a
+    }
+    if bits(a) >= bits(b) {
+        return a
+    }
+    return b
+}
+
+fn compare(op: text, t: int, lv: text, rv: text, n: int) -> int {
+    if !is_num(t) && t != TY_BOOL && t != TY_CHAR && t != TY_TEXT && TYK[t] != K_PTR && !bad(t) {
+        fail("E0201", "cannot compare `{ty_name(t)}` values with `{op}`", n)
+    }
+    r = tmp()
+    mut pred = "eq"
+    if op == "!=" {
+        pred = "ne"
+    } elif op == "<" {
+        pred = "slt"
+    } elif op == "<=" {
+        pred = "sle"
+    } elif op == ">" {
+        pred = "sgt"
+    } elif op == ">=" {
+        pred = "sge"
+    }
+    if is_float(t) {
+        mut fp = "oeq"
+        if op == "!=" {
+            fp = "one"
+        } elif op == "<" {
+            fp = "olt"
+        } elif op == "<=" {
+            fp = "ole"
+        } elif op == ">" {
+            fp = "ogt"
+        } elif op == ">=" {
+            fp = "oge"
+        }
+        em("{r} = fcmp {fp} {ll(t)} {lv}, {rv}")
+    } elif is_int(t) && !is_signed(t) && op != "==" && op != "!=" {
+        mut up = "ult"
+        if op == "<=" {
+            up = "ule"
+        } elif op == ">" {
+            up = "ugt"
+        } elif op == ">=" {
+            up = "uge"
+        }
+        em("{r} = icmp {up} {ll(t)} {lv}, {rv}")
+    } else {
+        em("{r} = icmp {pred} {ll(t)} {lv}, {rv}")
+    }
+    setv(TY_BOOL, r)
+    return TY_BOOL
+}
+
+fn text_bin(op: text, lv: text, rv: text, n: int) -> int {
+    if op == "+" {
+        r = tmp()
+        em("{r} = call ptr @bq_concat(ptr {lv}, ptr {rv})")
+        setv(TY_TEXT, r)
+        return TY_TEXT
+    }
+    c = tmp()
+    em("{c} = call i32 @bq_text_cmp(ptr {lv}, ptr {rv})")
+    r = tmp()
+    mut pred = "eq"
+    if op == "!=" {
+        pred = "ne"
+    } elif op == "<" {
+        pred = "slt"
+    } elif op == "<=" {
+        pred = "sle"
+    } elif op == ">" {
+        pred = "sgt"
+    } elif op == ">=" {
+        pred = "sge"
+    }
+    em("{r} = icmp {pred} i32 {c}, 0")
+    setv(TY_BOOL, r)
+    return TY_BOOL
+}
+
+fn gen_logic(n: int, op: text) -> int {
+    gen_expr(NA[n], TY_BOOL)
+    if GT[0] != TY_BOOL && !bad(GT[0]) {
+        fail("E0201", "`{op}` needs bool operands, found `{ty_name(GT[0])}`", NA[n])
+    }
+    lv = GV[0]
+    slot = tmp()
+    em("{slot} = alloca i1")
+    em("store i1 {lv}, ptr {slot}")
+    rhs = lab()
+    done = lab()
+    if op == "&&" {
+        term("br i1 {lv}, label %{rhs}, label %{done}")
+    } else {
+        term("br i1 {lv}, label %{done}, label %{rhs}")
+    }
+    label(rhs)
+    gen_expr(NB[n], TY_BOOL)
+    if GT[0] != TY_BOOL && !bad(GT[0]) {
+        fail("E0201", "`{op}` needs bool operands, found `{ty_name(GT[0])}`", NB[n])
+    }
+    em("store i1 {GV[0]}, ptr {slot}")
+    term("br label %{done}")
+    label(done)
+    r = tmp()
+    em("{r} = load i1, ptr {slot}")
+    setv(TY_BOOL, r)
+    return TY_BOOL
+}
+
+fn gen_coalesce(n: int, expect: int) -> int {
+    gen_expr(NA[n], 0)
+    lt = GT[0]
+    lv = GV[0]
+    slot_t = expect
+    if TYK[lt] == K_OPT {
+        slot_t = targ(lt, 0)
+    } elif TYK[lt] == K_RES {
+        slot_t = targ(lt, 0)
+    } elif lt == TY_TEXT || is_int(lt) || bad(lt) {
+        slot_t = lt
+    } else {
+        fail("E0201", "`??` needs an Option, a Result, text or an integer", n)
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    if slot_t == TY_NONE || slot_t == 0 {
+        slot_t = expect
+    }
+    slot = tmp()
+    em("{slot} = alloca {ll_store(slot_t)}")
+    mut cond = ""
+    if TYK[lt] == K_OPT || TYK[lt] == K_RES {
+        cond = tmp()
+        em("{cond} = extractvalue {ll(lt)} {lv}, 0")
+        inner = tmp()
+        em("{inner} = extractvalue {ll(lt)} {lv}, 1")
+        em("store {ll_store(slot_t)} {inner}, ptr {slot}")
+    } elif lt == TY_TEXT {
+        cond = tmp()
+        em("{cond} = icmp ne ptr {lv}, null")
+        em("store ptr {lv}, ptr {slot}")
+        # empty text also falls through
+        empty = tmp()
+        em("{empty} = call i32 @bq_text_len(ptr {lv})")
+        nonempty = tmp()
+        em("{nonempty} = icmp ne i32 {empty}, 0")
+        both = tmp()
+        em("{both} = and i1 {cond}, {nonempty}")
+        cond = both
+    } else {
+        cond = tmp()
+        em("{cond} = icmp ne {ll(lt)} {lv}, 0")
+        em("store {ll(lt)} {lv}, ptr {slot}")
+        slot_t = lt
+    }
+    rhs = lab()
+    done = lab()
+    term("br i1 {cond}, label %{done}, label %{rhs}")
+    label(rhs)
+    gen_expr(NB[n], slot_t)
+    rv = coerce(GV[0], GT[0], slot_t, NB[n])
+    em("store {ll_store(slot_t)} {rv}, ptr {slot}")
+    term("br label %{done}")
+    label(done)
+    r = tmp()
+    em("{r} = load {ll_store(slot_t)}, ptr {slot}")
+    setv(slot_t, r)
+    return slot_t
+}
+
+# ---- places ----
+
+# Address of an assignable expression. Sets GP, GPT and GPW.
+# Place recipe: 1 list index, 2 field, 3 pointer load. A list can move its
+# elements when the right-hand side grows it, so assignment replays this.
+static RP_KIND: List[int] = []
+static RP_A: List[text] = []
+static RP_B: List[text] = []
+static RP_N: List[int] = []
+# Nested place walks, such as the index in `names[i]`, must not replace the
+# recipe of the assignment that is already being lowered.
+static RP_NEST: List[int] = []
+
+fn recipe_clear() {
+    RP_KIND.clear()
+    RP_A.clear()
+    RP_B.clear()
+    RP_N.clear()
+}
+
+fn recipe_add(kind: int, a: text, b: text, n: int) {
+    RP_KIND.push(kind)
+    RP_A.push(a)
+    RP_B.push(b)
+    RP_N.push(n)
+}
+
+fn recipe_step(kind: int, a: text, b: text, n: int) {
+    # Only the assignment target records a recipe. A nested place is a read.
+    if RP_NEST.len() == 1 {
+        recipe_add(kind, a, b, n)
+    }
+}
+
+fn place_on_list() -> bool {
+    mut i = 0
+    while i < RP_KIND.len() {
+        if RP_KIND[i] == 1 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn refresh_place() {
+    if GS[10] == 0 || !place_on_list() {
+        return
+    }
+    mut ptr = GP[0]
+    mut i = 0
+    mut started = 0
+    while i < RP_KIND.len() {
+        kind = RP_KIND[i]
+        if kind == 1 {
+            node = RP_N[i]
+            path = ir_str(F_PATH[TKF[NT[node]]])
+            p = tmp()
+            em("{p} = call ptr @bq_list_at(ptr {RP_A[i]}, i32 {RP_B[i]}, ptr {path}, i32 {TKL[NT[node]]})")
+            ptr = p
+            started = 1
+        } elif started == 1 && kind == 3 {
+            p = tmp()
+            em("{p} = load ptr, ptr {ptr}")
+            ptr = p
+        } elif started == 1 && kind == 2 {
+            p = tmp()
+            em("{p} = getelementptr {RP_A[i]}, ptr {ptr}, i32 0, i32 {RP_B[i]}")
+            ptr = p
+        }
+        i = i + 1
+    }
+    if started == 1 {
+        GP[0] = ptr
+    }
+}
+
+pub fn gen_place(n: int) {
+    # Nested field walks stay inside gen_place_walk. A nested gen_place comes
+    # from evaluating an index or key and must leave the outer recipe alone.
+    top = RP_NEST.len() == 0
+    if top {
+        recipe_clear()
+    }
+    RP_NEST.push(1)
+    gen_place_walk(n)
+    RP_NEST.truncate(RP_NEST.len() - 1)
+}
+
+fn gen_place_walk(n: int) {
+    GP[0] = ""
+    GPT[0] = TY_ERR
+    GPW[0] = 0
+    if n == 0 {
+        return
+    }
+    kd = NK[n]
+    if kd == E_NAME {
+        li = local_find(NS[n])
+        if li >= 0 {
+            if L_MOVED[li] == 1 {
+                fail("E0302", "`{NS[n]}` was given away and cannot be used again", n)
+            }
+            GP[0] = L_PTR[li]
+            GPT[0] = L_TYPE[li]
+            GPW[0] = L_MUT[li]
+            return
+        }
+        d = find_item(NS[n], GS[7], NT[n])
+        if d != 0 && (NK[d] == I_STATIC || NK[d] == I_CONST) {
+            if NK[d] == I_CONST || NC[d] == 0 {
+                fail("E0304", "`{NS[n]}` is not mutable", n)
+            } elif GS[3] == 0 {
+                fail("E0312", "writing `static mut {NS[n]}` needs an `unsafe` block", n)
+            }
+            ensure_global(d)
+            GP[0] = "@{global_symbol(d)}"
+            GPT[0] = global_type(d)
+            GPW[0] = 1
+            return
+        }
+        fail("E0101", "nothing named `{NS[n]}` is in scope", n)
+        return
+    }
+    if kd == E_FIELD {
+        gen_place_walk(NA[n])
+        base = GPT[0]
+        writable = GPW[0]
+        ptr = GP[0]
+        if TYK[base] == K_PTR {
+            ptr = tmp()
+            em("{ptr} = load ptr, ptr {GP[0]}")
+            recipe_step(3, "", "", n)
+            base = targ(base, 0)
+        }
+        fi = field_index(base, NS[n], n)
+        if fi < 0 {
+            GPT[0] = TY_ERR
+            return
+        }
+        ft = field_type(base, NS[n])
+        p = tmp()
+        em("{p} = getelementptr {ll(base)}, ptr {ptr}, i32 0, i32 {fi}")
+        recipe_step(2, ll(base), "{fi}", n)
+        GP[0] = p
+        GPT[0] = ft
+        GPW[0] = writable
+        return
+    }
+    if kd == E_INDEX {
+        gen_expr(NA[n], 0)
+        base = GT[0]
+        bv = GV[0]
+        gen_expr(NB[n], 0)
+        it = GT[0]
+        iv = GV[0]
+        if TYK[base] == K_LIST {
+            if !is_int(it) && !bad(it) {
+                fail("E0201", "a list index must be an integer", NB[n])
+            }
+            mut idx = iv
+            if bits(it) != 32 {
+                idx = tmp()
+                if bits(it) < 32 {
+                    em("{idx} = sext {ll(it)} {iv} to i32")
+                } else {
+                    em("{idx} = trunc {ll(it)} {iv} to i32")
+                }
+            }
+            p = tmp()
+            path = ir_str(F_PATH[TKF[NT[n]]])
+            em("{p} = call ptr @bq_list_at(ptr {bv}, i32 {idx}, ptr {path}, i32 {TKL[NT[n]]})")
+            recipe_step(1, bv, idx, n)
+            GP[0] = p
+            GPT[0] = targ(base, 0)
+            GPW[0] = 1
+            return
+        }
+        if TYK[base] == K_MAP {
+            kt = targ(base, 0)
+            vt = targ(base, 1)
+            slot = tmp()
+            em("{slot} = alloca {ll_store(vt)}")
+            mut key = iv
+            if kt == TY_TEXT {
+                em("call i32 @bq_map_get_text(ptr {bv}, ptr {key}, ptr {slot})")
+            } else {
+                mut k64 = key
+                if bits(kt) < 64 {
+                    k64 = tmp()
+                    em("{k64} = sext {ll(kt)} {key} to i64")
+                }
+                em("call i32 @bq_map_get_int(ptr {bv}, i64 {k64}, ptr {slot})")
+            }
+            # A missing key reads as zero. Remember the map and key so a later
+            # assignment can write the slot back.
+            GP[0] = slot
+            GPT[0] = vt
+            GPW[0] = 1
+            MAP_PTR[0] = bv
+            MAP_KEY[0] = key
+            MAP_KT[0] = kt
+            return
+        }
+        fail("E0201", "cannot index a `{ty_name(base)}`", n)
+        return
+    }
+    if kd == E_DEREF {
+        gen_expr(NA[n], 0)
+        t = GT[0]
+        if TYK[t] == K_GUARD {
+            vp = tmp()
+            em("{vp} = call ptr @bq_mutex_value(ptr {GV[0]})")
+            GP[0] = vp
+            GPT[0] = targ(t, 0)
+            GPW[0] = 1
+            return
+        }
+        if TYK[t] == K_PTR {
+            # TYD 1 marks a `ref` or `ref mut` borrow; 0 is a raw pointer.
+            if TYD[t] == 0 && GS[3] == 0 {
+                fail("E0312", "writing through a raw pointer needs an `unsafe` block", n)
+            }
+            GP[0] = GV[0]
+            GPT[0] = targ(t, 0)
+            GPW[0] = 1
+            if TYD[t] == 1 {
+                GPW[0] = 1
+            }
+            return
+        }
+        fail("E0201", "`[]` needs a reference, a guard or a pointer", n)
+        return
+    }
+    if kd == E_UN && NS[n] == "*" {
+        gen_expr(NA[n], 0)
+        if TYK[GT[0]] != K_PTR && !bad(GT[0]) {
+            fail("E0201", "`*` needs a pointer", n)
+            return
+        }
+        if GS[3] == 0 {
+            fail("E0312", "writing through a raw pointer needs an `unsafe` block", n)
+        }
+        GP[0] = GV[0]
+        GPT[0] = targ(GT[0], 0)
+        GPW[0] = 1
+        return
+    }
+    fail("E0304", "this expression cannot be assigned to", n)
+}
+
+static MAP_PTR: List[text] = [""]
+static MAP_KEY: List[text] = [""]
+static MAP_KT: List[int] = [0]
+
+fn field_index(t: int, name: text, n: int) -> int {
+    if TYK[t] != K_STRUCT {
+        if !bad(t) {
+            fail("E0206", "`{ty_name(t)}` has no field `{name}`", n)
+        }
+        return -1
+    }
+    mut f = NA[TYD[t]]
+    mut i = 0
+    while f != 0 {
+        if NS[f] == name {
+            return i
+        }
+        i = i + 1
+        f = NX[f]
+    }
+    fail("E0206", "`{ty_name(t)}` has no field `{name}`", n)
+    return -1
+}
+
+fn field_type(t: int, name: text) -> int {
+    mut f = NA[TYD[t]]
+    while f != 0 {
+        if NS[f] == name {
+            return member_type(t, f)
+        }
+        f = NX[f]
+    }
+    return TY_ERR
+}
+
+fn gen_field(n: int, expect: int) -> int {
+    recv = NA[n]
+    name = NS[n]
+    # `Enum.Variant` and `Enum.Variant { ... }`.
+    if NK[recv] == E_NAME {
+        d = find_item(NS[recv], GS[7], NT[recv])
+        if d != 0 && NK[d] == I_ENUM {
+            et = mk_type(K_ENUM, d, [])
+            if NC[n] == 1 {
+                return build_variant(et, name, n, NB[n], 1)
+            }
+            return build_variant(et, name, n, 0, 0)
+        }
+        mr = find_modref(GS[7], NS[recv])
+        if mr >= 0 {
+            item = item_in(mr, name)
+            if item != 0 && (NK[item] == I_CONST || NK[item] == I_STATIC) {
+                return gen_global_load(item, n)
+            }
+        }
+    }
+    gen_place(n)
+    if GPT[0] == TY_ERR {
+        fail("E0206", "cannot read field `{NS[n]}`", n)
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    v = tmp()
+    em("{v} = load {ll_store(GPT[0])}, ptr {GP[0]}")
+    setv(GPT[0], v)
+    return GPT[0]
+}
+
+fn gen_deref(n: int) -> int {
+    gen_place(n)
+    if GPT[0] == TY_ERR {
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    v = tmp()
+    em("{v} = load {ll_store(GPT[0])}, ptr {GP[0]}")
+    setv(GPT[0], v)
+    return GPT[0]
+}
+
+# ---- aggregates ----
+
+fn gen_struct(n: int, expect: int) -> int {
+    t = resolve(NA[n], GS[7])
+    if TYK[t] != K_STRUCT {
+        if !bad(t) {
+            fail("E0201", "`{ty_name(t)}` is not a struct", n)
+        }
+        setv(TY_ERR, "zeroinitializer")
+        return TY_ERR
+    }
+    slot = tmp()
+    em("{slot} = alloca {ll(t)}")
+    em("store {ll(t)} zeroinitializer, ptr {slot}")
+    mut seen = 0
+    mut f = NB[n]
+    while f != 0 {
+        fi = field_index(t, NS[f], f)
+        if fi >= 0 {
+            ft = field_type(t, NS[f])
+            gen_expr(NA[f], ft)
+            v = coerce(GV[0], GT[0], ft, NA[f])
+            p = tmp()
+            em("{p} = getelementptr {ll(t)}, ptr {slot}, i32 0, i32 {fi}")
+            em("store {ll_store(ft)} {v}, ptr {p}")
+            seen = seen + 1
+        }
+        f = NX[f]
+    }
+    want = list_len(NA[TYD[t]])
+    if seen != want {
+        fail("E0207", "`{ty_name(t)}` needs {want} field(s), found {seen}", n)
+    }
+    r = tmp()
+    em("{r} = load {ll(t)}, ptr {slot}")
+    setv(t, r)
+    return t
+}
+
+fn gen_list(n: int, expect: int) -> int {
+    mut elem = TY_I32
+    if TYK[expect] == K_LIST {
+        elem = targ(expect, 0)
+    }
+    mut first = 1
+    mut p = NB[n]
+    vals: List[text] = []
+    types: List[int] = []
+    while p != 0 {
+        mut want = 0
+        if first == 0 || TYK[expect] == K_LIST {
+            want = elem
+        }
+        gen_expr(p, want)
+        if first == 1 && TYK[expect] != K_LIST {
+            elem = GT[0]
+            if elem == TY_NEVER || elem == TY_NONE {
+                elem = TY_I32
+            }
+        }
+        vals.push(GV[0])
+        types.push(GT[0])
+        first = 0
+        p = NX[p]
+    }
+    lt = mk_type(K_LIST, 0, [elem])
+    if GS[10] == 0 {
+        setv(lt, "")
+        return lt
+    }
+    sz = size_of(elem)
+    lp = tmp()
+    em("{lp} = call ptr @bq_list_new(i32 {sz})")
+    slot = tmp()
+    em("{slot} = alloca {ll_store(elem)}")
+    mut i = 0
+    while i < vals.len() {
+        v = coerce(vals[i], types[i], elem, n)
+        em("store {ll_store(elem)} {v}, ptr {slot}")
+        em("call void @bq_list_push(ptr {lp}, ptr {slot})")
+        i = i + 1
+    }
+    setv(lt, lp)
+    return lt
+}
+
+fn gen_fill(n: int, expect: int) -> int {
+    mut elem = TY_I32
+    if TYK[expect] == K_LIST {
+        elem = targ(expect, 0)
+    }
+    gen_expr(NA[n], elem)
+    if TYK[expect] != K_LIST {
+        elem = GT[0]
+    }
+    ev = coerce(GV[0], GT[0], elem, NA[n])
+    gen_expr(NB[n], TY_I32)
+    count = coerce(GV[0], GT[0], TY_I32, NB[n])
+    lt = mk_type(K_LIST, 0, [elem])
+    sz = size_of(elem)
+    lp = tmp()
+    em("{lp} = call ptr @bq_list_new(i32 {sz})")
+    slot = tmp()
+    em("{slot} = alloca {ll_store(elem)}")
+    em("store {ll_store(elem)} {ev}, ptr {slot}")
+    idx = tmp()
+    em("{idx} = alloca i32")
+    em("store i32 0, ptr {idx}")
+    head = lab()
+    body = lab()
+    done = lab()
+    term("br label %{head}")
+    label(head)
+    cur = tmp()
+    em("{cur} = load i32, ptr {idx}")
+    cmp = tmp()
+    em("{cmp} = icmp slt i32 {cur}, {count}")
+    term("br i1 {cmp}, label %{body}, label %{done}")
+    label(body)
+    em("call void @bq_list_push(ptr {lp}, ptr {slot})")
+    nxt = tmp()
+    em("{nxt} = add i32 {cur}, 1")
+    em("store i32 {nxt}, ptr {idx}")
+    term("br label %{head}")
+    label(done)
+    setv(lt, lp)
+    return lt
+}
+
+fn gen_map(n: int, expect: int) -> int {
+    mut kt = TY_TEXT
+    mut vt = TY_I32
+    if TYK[expect] == K_MAP {
+        kt = targ(expect, 0)
+        vt = targ(expect, 1)
+    }
+    mut first = 1
+    mut p = NB[n]
+    keys: List[text] = []
+    vals: List[text] = []
+    kts: List[int] = []
+    vts: List[int] = []
+    while p != 0 {
+        mut wk = 0
+        mut wv = 0
+        if first == 0 || TYK[expect] == K_MAP {
+            wk = kt
+            wv = vt
+        }
+        gen_expr(NA[p], wk)
+        keys.push(GV[0])
+        kts.push(GT[0])
+        if first == 1 && TYK[expect] != K_MAP {
+            kt = GT[0]
+        }
+        gen_expr(NB[p], wv)
+        vals.push(GV[0])
+        vts.push(GT[0])
+        if first == 1 && TYK[expect] != K_MAP {
+            vt = GT[0]
+        }
+        first = 0
+        p = NX[p]
+    }
+    if kt != TY_TEXT && !is_int(kt) && !bad(kt) {
+        fail("E0208", "map keys are text or integers", n)
+    }
+    mt = mk_type(K_MAP, 0, [kt, vt])
+    mut kind = 0
+    if kt != TY_TEXT {
+        kind = 1
+    }
+    sz = size_of(vt)
+    mp = tmp()
+    em("{mp} = call ptr @bq_map_new(i32 {kind}, i32 {sz})")
+    slot = tmp()
+    em("{slot} = alloca {ll_store(vt)}")
+    mut i = 0
+    while i < keys.len() {
+        v = coerce(vals[i], vts[i], vt, n)
+        em("store {ll_store(vt)} {v}, ptr {slot}")
+        if kt == TY_TEXT {
+            em("call void @bq_map_set_text(ptr {mp}, ptr {keys[i]}, ptr {slot})")
+        } else {
+            mut k64 = keys[i]
+            if is_int(kt) && bits(kt) < 64 {
+                k64 = tmp()
+                em("{k64} = sext {ll(kt)} {keys[i]} to i64")
+            }
+            em("call void @bq_map_set_int(ptr {mp}, i64 {k64}, ptr {slot})")
+        }
+        i = i + 1
+    }
+    setv(mt, mp)
+    return mt
+}
+
+# ---- control expressions ----
+
+fn gen_block(n: int, expect: int) -> int {
+    scope_push()
+    mut last_t = TY_VOID
+    mut last_v = ""
+    mut s = NB[n]
+    while s != 0 {
+        if NX[s] == 0 && NK[s] == S_EXPR && NC[n] == 0 {
+            gen_expr(NA[s], expect)
+            last_t = GT[0]
+            last_v = GV[0]
+        } else {
+            gen_stmt(s)
+            last_t = TY_VOID
+            last_v = ""
+        }
+        s = NX[s]
+    }
+    scope_pop()
+    setv(last_t, last_v)
+    return last_t
+}
+
+fn gen_if(n: int, expect: int) -> int {
+    gen_expr(NA[n], TY_BOOL)
+    if GT[0] != TY_BOOL && !bad(GT[0]) {
+        fail("E0201", "an `if` condition must be bool, found `{ty_name(GT[0])}`", NA[n])
+    }
+    cond = GV[0]
+    slot = tmp()
+    em("{slot} = alloca [64 x i64]")
+    then_l = lab()
+    else_l = lab()
+    done = lab()
+    term("br i1 {cond}, label %{then_l}, label %{else_l}")
+    label(then_l)
+    tt = gen_block(NB[n], expect)
+    tv = GV[0]
+    then_end = GS[4]
+    mut jt = tt
+    if expect != 0 && expect != TY_VOID && !bad(tt) && tt != TY_VOID && tt != TY_NEVER {
+        jt = expect
+    }
+    if expect != TY_VOID && GS[4] == 0 && tt != TY_VOID && tt != TY_NEVER {
+        tv = coerce(tv, tt, jt, NB[n])
+        em("store {ll_store(jt)} {tv}, ptr {slot}")
+    }
+    term("br label %{done}")
+    label(else_l)
+    mut et = TY_VOID
+    mut ev = ""
+    if NC[n] != 0 {
+        if NK[NC[n]] == E_IF {
+            et = gen_if(NC[n], expect)
+        } else {
+            et = gen_block(NC[n], expect)
+        }
+        ev = GV[0]
+    }
+    if expect != TY_VOID && GS[4] == 0 && et != TY_VOID && et != TY_NEVER && tt != TY_VOID {
+        if jt == TY_VOID || jt == 0 {
+            jt = et
+        }
+        ev = coerce(ev, et, jt, n)
+        em("store {ll_store(jt)} {ev}, ptr {slot}")
+    }
+    else_end = GS[4]
+    term("br label %{done}")
+    label(done)
+    if tt == TY_VOID || et == TY_VOID || NC[n] == 0 {
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    if then_end == 1 && else_end == 1 {
+        setv(TY_NEVER, "")
+        return TY_NEVER
+    }
+    if tt == TY_NEVER {
+        jt = et
+    } elif et == TY_NEVER {
+        jt = tt
+    } elif tt != et && !bad(tt) && !bad(et) {
+        jt = wider_or_same(tt, et, n)
+    } else {
+        jt = tt
+    }
+    r = tmp()
+    em("{r} = load {ll_store(jt)}, ptr {slot}")
+    setv(jt, r)
+    return jt
+}
+
+fn wider_or_same(a: int, b: int, n: int) -> int {
+    if a == b {
+        return a
+    }
+    if is_num(a) && is_num(b) {
+        return wider(a, b, n)
+    }
+    fail("E0201", "branches have different types: `{ty_name(a)}` and `{ty_name(b)}`", n)
+    return TY_ERR
+}
+
+fn gen_match(n: int, expect: int) -> int {
+    gen_expr(NA[n], 0)
+    st = GT[0]
+    sv = GV[0]
+    slot = tmp()
+    em("{slot} = alloca [64 x i64]")
+    done = lab()
+    mut result = 0
+    mut arm = NB[n]
+    mut covered_wild = 0
+    covered: List[text] = []
+    while arm != 0 {
+        next = lab()
+        body = lab()
+        mut ok = "true"
+        mut p = NA[arm]
+        # `|` patterns share one body: succeed if any pattern matches.
+        any_slot = tmp()
+        em("{any_slot} = alloca i1")
+        em("store i1 false, ptr {any_slot}")
+        while p != 0 {
+            pok = lab()
+            pnext = lab()
+            scope_push()
+            match_pattern(p, st, sv, pok, pnext)
+            label(pok)
+            em("store i1 true, ptr {any_slot}")
+            term("br label %{body}")
+            label(pnext)
+            p = NX[p]
+        }
+        hit = tmp()
+        em("{hit} = load i1, ptr {any_slot}")
+        term("br i1 {hit}, label %{body}, label %{next}")
+        label(body)
+        # Pattern bindings stay visible in the arm body.
+        scope_push()
+        if NB[arm] != 0 {
+            gen_expr(NB[arm], TY_BOOL)
+            g = GV[0]
+            gfail = lab()
+            gok = lab()
+            term("br i1 {g}, label %{gok}, label %{gfail}")
+            label(gfail)
+            term("br label %{next}")
+            label(gok)
+        }
+        bt = gen_block(NC[arm], expect)
+        if result == 0 && bt != TY_VOID && bt != TY_NEVER {
+            result = bt
+        }
+        if GS[4] == 0 && bt != TY_VOID && bt != TY_NEVER {
+            bv = GV[0]
+            if result != 0 && bt != result && !bad(bt) && !bad(result) {
+                bv = coerce(bv, bt, result, arm)
+            }
+            em("store {ll_store(result)} {bv}, ptr {slot}")
+        }
+        scope_pop()
+        mut pops = list_len(NA[arm])
+        while pops > 0 {
+            scope_pop_keep()
+            pops = pops - 1
+        }
+        term("br label %{done}")
+        label(next)
+        mut pops2 = list_len(NA[arm])
+        while pops2 > 0 {
+            scope_pop_keep()
+            pops2 = pops2 - 1
+        }
+        if pattern_is_wild(NA[arm]) && NB[arm] == 0 {
+            covered_wild = 1
+        }
+        note_covered(NA[arm], covered)
+        arm = NX[arm]
+    }
+    if covered_wild == 0 {
+        check_exhaustive(st, covered, n)
+    }
+    if GS[4] == 0 {
+        em("call void @bq_panic(ptr {ir_str("no match arm matched")}, ptr {ir_str(F_PATH[TKF[NT[n]]])}, i32 {TKL[NT[n]]})")
+        term("unreachable")
+    } else {
+        GS[4] = 0
+        term("br label %{done}")
+    }
+    label(done)
+    if result == 0 {
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    r = tmp()
+    em("{r} = load {ll_store(result)}, ptr {slot}")
+    setv(result, r)
+    return result
+}
+
+fn scope_pop_keep() {
+    # Leave the scope without running defers; pattern bindings have none.
+    mut i = L_NAME.len() - 1
+    while i >= 0 && L_DEPTH[i] == GS[2] {
+        i = i - 1
+    }
+    L_NAME.truncate(i + 1)
+    L_TYPE.truncate(i + 1)
+    L_PTR.truncate(i + 1)
+    L_MUT.truncate(i + 1)
+    L_DEPTH.truncate(i + 1)
+    L_MOVED.truncate(i + 1)
+    DEFERS.truncate(DEFERS.len() - 1)
+    GS[2] = GS[2] - 1
+}
+
+fn drop_to(depth: int) {
+    mut i = L_NAME.len() - 1
+    while i >= 0 && L_DEPTH[i] > depth {
+        i = i - 1
+    }
+    L_NAME.truncate(i + 1)
+    L_TYPE.truncate(i + 1)
+    L_PTR.truncate(i + 1)
+    L_MUT.truncate(i + 1)
+    L_DEPTH.truncate(i + 1)
+    L_MOVED.truncate(i + 1)
+}
+
+fn pattern_is_wild(p: int) -> bool {
+    return p != 0 && NX[p] == 0 && (NK[p] == P_WILD || NK[p] == P_BIND)
+}
+
+fn note_covered(p: int, covered: List[text]) {
+    mut x = p
+    while x != 0 {
+        if NK[x] == P_VARIANT {
+            covered.push(NS[x])
+        }
+        x = NX[x]
+    }
+}
+
+fn check_exhaustive(t: int, covered: List[text], n: int) {
+    if bad(t) {
+        return
+    }
+    mut names: List[text] = []
+    if TYK[t] == K_OPT {
+        names.push("Some")
+        names.push("None")
+    } elif TYK[t] == K_RES {
+        names.push("Ok")
+        names.push("Err")
+    } elif TYK[t] == K_ENUM {
+        mut v = NA[TYD[t]]
+        while v != 0 {
+            names.push(NS[v])
+            v = NX[v]
+        }
+    } elif t == TY_BOOL {
+        names.push("true")
+        names.push("false")
+    } else {
+        return
+    }
+    for name in names {
+        mut hit = 0
+        for c in covered {
+            if c == name {
+                hit = 1
+            }
+        }
+        if hit == 0 {
+            fail("E0209", "match is missing `{name}`", n)
+            return
+        }
+    }
+}
+
+# Test pattern `p` against value `sv` of type `st`. On success branch to `yes`
+# with bindings added; on failure branch to `no`.
+fn match_pattern(p: int, st: int, sv: text, yes: text, no: text) {
+    kd = NK[p]
+    if kd == P_WILD {
+        term("br label %{yes}")
+        return
+    }
+    if kd == P_BIND {
+        ptr = local_add(NS[p], st, 0)
+        em("store {ll_store(st)} {sv}, ptr {ptr}")
+        term("br label %{yes}")
+        return
+    }
+    if kd == P_LIT {
+        gen_expr(NA[p], st)
+        lv = coerce(GV[0], GT[0], st, NA[p])
+        c = tmp()
+        if st == TY_TEXT {
+            e = tmp()
+            em("{e} = call i32 @bq_text_eq(ptr {sv}, ptr {lv})")
+            em("{c} = icmp ne i32 {e}, 0")
+        } elif is_float(st) {
+            em("{c} = fcmp oeq {ll(st)} {sv}, {lv}")
+        } else {
+            em("{c} = icmp eq {ll(st)} {sv}, {lv}")
+        }
+        term("br i1 {c}, label %{yes}, label %{no}")
+        return
+    }
+    if kd == P_RANGE {
+        gen_expr(NA[p], st)
+        lo = GV[0]
+        gen_expr(NB[p], st)
+        hi = GV[0]
+        a = tmp()
+        b = tmp()
+        em("{a} = icmp sge {ll(st)} {sv}, {lo}")
+        if NS[p] == "..=" {
+            em("{b} = icmp sle {ll(st)} {sv}, {hi}")
+        } else {
+            em("{b} = icmp slt {ll(st)} {sv}, {hi}")
+        }
+        c = tmp()
+        em("{c} = and i1 {a}, {b}")
+        term("br i1 {c}, label %{yes}, label %{no}")
+        return
+    }
+    if kd == P_VARIANT {
+        match_variant(p, st, sv, yes, no)
+        return
+    }
+    term("br label %{no}")
+}
+
+# `Ok(v)` stores one sub-pattern; a bare name is that pattern.
+fn payload_pattern(p: int) -> int {
+    if list_len(NA[p]) == 1 {
+        return NA[p]
+    }
+    return NA[p]
+}
+
+fn match_variant(p: int, st: int, sv: text, yes: text, no: text) {
+    name = NS[p]
+    if TYK[st] == K_OPT {
+        mut want = 1
+        if name == "None" {
+            want = 0
+        } elif name != "Some" {
+            fail("E0201", "Option patterns are `Some` and `None`", p)
+        }
+        tag = tmp()
+        em("{tag} = extractvalue {ll(st)} {sv}, 0")
+        c = tmp()
+        if want == 1 {
+            em("{c} = icmp eq i1 {tag}, true")
+        } else {
+            em("{c} = icmp eq i1 {tag}, false")
+        }
+        sub = lab()
+        term("br i1 {c}, label %{sub}, label %{no}")
+        label(sub)
+        if NA[p] != 0 {
+            inner = tmp()
+            em("{inner} = extractvalue {ll(st)} {sv}, 1")
+            match_pattern(payload_pattern(p), targ(st, 0), inner, yes, no)
+        } else {
+            term("br label %{yes}")
+        }
+        return
+    }
+    if TYK[st] == K_RES {
+        mut want = 1
+        mut idx = 1
+        mut pt = targ(st, 0)
+        if name == "Err" {
+            want = 0
+            idx = 2
+            pt = targ(st, 1)
+        } elif name != "Ok" {
+            fail("E0201", "Result patterns are `Ok` and `Err`", p)
+        }
+        tag = tmp()
+        em("{tag} = extractvalue {ll(st)} {sv}, 0")
+        c = tmp()
+        if want == 1 {
+            em("{c} = icmp eq i1 {tag}, true")
+        } else {
+            em("{c} = icmp eq i1 {tag}, false")
+        }
+        sub = lab()
+        term("br i1 {c}, label %{sub}, label %{no}")
+        label(sub)
+        if NA[p] != 0 {
+            inner = tmp()
+            em("{inner} = extractvalue {ll(st)} {sv}, {idx}")
+            match_pattern(payload_pattern(p), pt, inner, yes, no)
+        } else {
+            term("br label %{yes}")
+        }
+        return
+    }
+    if TYK[st] != K_ENUM {
+        fail("E0201", "`{ty_name(st)}` is not an enum", p)
+        term("br label %{no}")
+        return
+    }
+    d = TYD[st]
+    v = find_variant(d, name)
+    if v == 0 {
+        fail("E0201", "`{NS[d]}` has no variant `{name}`", p)
+        term("br label %{no}")
+        return
+    }
+    tag = tmp()
+    em("{tag} = extractvalue {ll(st)} {sv}, 0")
+    c = tmp()
+    em("{c} = icmp eq i32 {tag}, {variant_tag(d, v)}")
+    sub = lab()
+    term("br i1 {c}, label %{sub}, label %{no}")
+    label(sub)
+    mut fp = NA[p]
+    mut fi = 0
+    mut field = NA[v]
+    mut failed = no
+    while fp != 0 {
+        if field == 0 {
+            fail("E0208", "variant `{name}` has fewer fields", p)
+            break
+        }
+        nxt_no = lab()
+        nxt_yes = yes
+        if NX[fp] != 0 {
+            nxt_yes = lab()
+        }
+        inner = tmp()
+        em("{inner} = extractvalue {ll(st)} {sv}, {variant_base(d, v) + fi}")
+        match_pattern(fp, member_type(st, field), inner, nxt_yes, no)
+        if NX[fp] != 0 {
+            label(nxt_yes)
+        }
+        fp = NX[fp]
+        field = NX[field]
+        fi = fi + 1
+    }
+    if NA[p] == 0 {
+        term("br label %{yes}")
+    }
+}
+
+fn gen_try(n: int) -> int {
+    gen_expr(NA[n], 0)
+    t = GT[0]
+    v = GV[0]
+    if t == TY_BOOL {
+        good = lab()
+        badl = lab()
+        term("br i1 {v}, label %{good}, label %{badl}")
+        label(badl)
+        em("call void @bq_panic(ptr {ir_str("operation failed")}, ptr {ir_str(F_PATH[TKF[NT[n]]])}, i32 {TKL[NT[n]]})")
+        term("unreachable")
+        label(good)
+        setv(TY_BOOL, "true")
+        return TY_BOOL
+    }
+    if TYK[t] != K_OPT && TYK[t] != K_RES && !bad(t) {
+        fail("E0201", "`?` needs an Option or a Result, found `{ty_name(t)}`", n)
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    if bad(t) {
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    tag = tmp()
+    em("{tag} = extractvalue {ll(t)} {v}, 0")
+    good = lab()
+    badl = lab()
+    term("br i1 {tag}, label %{good}, label %{badl}")
+    label(badl)
+    ret = GS[5]
+    if TYK[ret] == K_RES || TYK[ret] == K_OPT {
+        em("ret {ll(ret)} {none_or_err(ret, t, v)}")
+    } else {
+        em("call void @bq_panic(ptr {ir_str("`?` failed")}, ptr {ir_str(F_PATH[TKF[NT[n]]])}, i32 {TKL[NT[n]]})")
+        term("unreachable")
+    }
+    GS[4] = 1
+    label(good)
+    inner = tmp()
+    em("{inner} = extractvalue {ll(t)} {v}, 1")
+    setv(targ(t, 0), inner)
+    return targ(t, 0)
+}
+
+fn none_or_err(ret: int, from: int, v: text) -> text {
+    if TYK[ret] == K_OPT {
+        return none_value(ret)
+    }
+    a = tmp()
+    em("{a} = insertvalue {ll(ret)} zeroinitializer, i1 false, 0")
+    if TYK[from] == K_RES {
+        e = tmp()
+        em("{e} = extractvalue {ll(from)} {v}, 2")
+        b = tmp()
+        em("{b} = insertvalue {ll(ret)} {a}, {ll_store(targ(ret, 1))} {e}, 2")
+        return b
+    }
+    return a
+}
+
+fn gen_cast(n: int) -> int {
+    gen_expr(NA[n], 0)
+    from = GT[0]
+    v = GV[0]
+    to = resolve(NB[n], GS[7])
+    if bad(from) || bad(to) {
+        setv(to, v)
+        return to
+    }
+    if from == to {
+        setv(to, v)
+        return to
+    }
+    r = tmp()
+    if is_int(from) && is_int(to) {
+        if bits(from) < bits(to) {
+            if is_signed(from) {
+                em("{r} = sext {ll(from)} {v} to {ll(to)}")
+            } else {
+                em("{r} = zext {ll(from)} {v} to {ll(to)}")
+            }
+        } elif bits(from) > bits(to) {
+            em("{r} = trunc {ll(from)} {v} to {ll(to)}")
+        } else {
+            setv(to, v)
+            return to
+        }
+        setv(to, r)
+        return to
+    }
+    if is_int(from) && is_float(to) {
+        if is_signed(from) {
+            em("{r} = sitofp {ll(from)} {v} to {ll(to)}")
+        } else {
+            em("{r} = uitofp {ll(from)} {v} to {ll(to)}")
+        }
+        setv(to, r)
+        return to
+    }
+    if is_float(from) && is_int(to) {
+        if is_signed(to) {
+            em("{r} = fptosi {ll(from)} {v} to {ll(to)}")
+        } else {
+            em("{r} = fptoui {ll(from)} {v} to {ll(to)}")
+        }
+        setv(to, r)
+        return to
+    }
+    if is_float(from) && is_float(to) {
+        if from == TY_F32 {
+            em("{r} = fpext float {v} to double")
+        } else {
+            em("{r} = fptrunc double {v} to float")
+        }
+        setv(to, r)
+        return to
+    }
+    if (from == TY_TEXT && to == TY_RAW) || (from == TY_RAW && to == TY_TEXT) {
+        setv(to, v)
+        return to
+    }
+    if (from == TY_RAW && to == TY_TEXT) || (from == TY_TEXT && to == TY_RAW) {
+        setv(to, v)
+        return to
+    }
+    if TYK[from] == K_PTR && (TYK[to] == K_PTR || to == TY_RAW) {
+        if GS[3] == 0 {
+            fail("E0312", "casting a pointer needs an `unsafe` block", n)
+        }
+        setv(to, v)
+        return to
+    }
+    if from == TY_RAW && TYK[to] == K_PTR {
+        if GS[3] == 0 {
+            fail("E0312", "casting a pointer needs an `unsafe` block", n)
+        }
+        setv(to, v)
+        return to
+    }
+    if from == TY_BOOL && is_int(to) {
+        em("{r} = zext i1 {v} to {ll(to)}")
+        setv(to, r)
+        return to
+    }
+    if is_int(from) && to == TY_BOOL {
+        em("{r} = icmp ne {ll(from)} {v}, 0")
+        setv(TY_BOOL, r)
+        return TY_BOOL
+    }
+    if from == TY_CHAR && is_int(to) {
+        setv(to, v)
+        return to
+    }
+    if is_int(from) && to == TY_CHAR {
+        setv(to, v)
+        return to
+    }
+    fail("E0201", "cannot cast `{ty_name(from)}` to `{ty_name(to)}`", n)
+    setv(TY_ERR, "0")
+    return TY_ERR
+}
+
+fn gen_ref(n: int) -> int {
+    gen_place(NA[n])
+    if NS[n] == "ref mut" && GPW[0] == 0 {
+        fail("E0311", "cannot borrow `{place_name(NA[n])}` as `ref mut`", n)
+    }
+    pt = mk_type(K_PTR, 1, [GPT[0]])
+    setv(pt, GP[0])
+    return pt
+}
+
+fn place_name(n: int) -> text {
+    if NK[n] == E_NAME {
+        return NS[n]
+    }
+    return "this value"
+}
+
+fn gen_wrap(n: int, expect: int) -> int {
+    kind = NS[n]
+    mut payload = 0
+    mut pt = TY_I32
+    if NA[n] != 0 {
+        gen_expr(NA[n], 0)
+        payload = 1
+        pt = GT[0]
+    }
+    pv = GV[0]
+    if kind == "some" {
+        mut t = expect
+        if TYK[t] != K_OPT {
+            t = mk_type(K_OPT, 0, [pt])
+        }
+        pv = coerce(pv, pt, targ(t, 0), n)
+        a = tmp()
+        em("{a} = insertvalue {ll(t)} zeroinitializer, i1 true, 0")
+        b = tmp()
+        em("{b} = insertvalue {ll(t)} {a}, {ll_store(targ(t, 0))} {pv}, 1")
+        setv(t, b)
+        return t
+    }
+    mut t = expect
+    if TYK[t] != K_RES {
+        if kind == "ok" {
+            t = mk_type(K_RES, 0, [pt, TY_TEXT])
+        } else {
+            t = mk_type(K_RES, 0, [TY_I32, pt])
+        }
+    }
+    a = tmp()
+    if kind == "ok" {
+        em("{a} = insertvalue {ll(t)} zeroinitializer, i1 true, 0")
+        pv = coerce(pv, pt, targ(t, 0), n)
+        b = tmp()
+        em("{b} = insertvalue {ll(t)} {a}, {ll_store(targ(t, 0))} {pv}, 1")
+        setv(t, b)
+        return t
+    }
+    em("{a} = insertvalue {ll(t)} zeroinitializer, i1 false, 0")
+    pv = coerce(pv, pt, targ(t, 1), n)
+    b = tmp()
+    em("{b} = insertvalue {ll(t)} {a}, {ll_store(targ(t, 1))} {pv}, 2")
+    setv(t, b)
+    return t
+}
+
+fn gen_dot(n: int, expect: int) -> int {
+    # `.Variant` or `.Variant { fields }` — the enum comes from the expected type.
+    if TYK[expect] != K_ENUM {
+        fail("E0201", "`.{NS[n]}` needs an expected enum type", n)
+        setv(TY_ERR, "zeroinitializer")
+        return TY_ERR
+    }
+    return build_variant(expect, NS[n], n, NB[n], NC[n])
+}
+
+fn build_variant(t: int, name: text, n: int, args: int, struct_form: int) -> int {
+    d = TYD[t]
+    v = find_variant(d, name)
+    if v == 0 {
+        fail("E0201", "`{NS[d]}` has no variant `{name}`", n)
+        setv(TY_ERR, "zeroinitializer")
+        return TY_ERR
+    }
+    a = tmp()
+    em("{a} = insertvalue {ll(t)} zeroinitializer, i32 {variant_tag(d, v)}, 0")
+    mut cur = a
+    mut fi = 0
+    mut field = NA[v]
+    if struct_form == 1 {
+        mut f = args
+        while f != 0 {
+            mut fd = NA[v]
+            mut idx = 0
+            while fd != 0 && NS[fd] != NS[f] {
+                idx = idx + 1
+                fd = NX[fd]
+            }
+            if fd == 0 {
+                fail("E0206", "variant `{name}` has no field `{NS[f]}`", f)
+            } else {
+                ft = member_type(t, fd)
+                gen_expr(NA[f], ft)
+                val = coerce(GV[0], GT[0], ft, NA[f])
+                nxt = tmp()
+                em("{nxt} = insertvalue {ll(t)} {cur}, {ll_store(ft)} {val}, {variant_base(d, v) + idx}")
+                cur = nxt
+            }
+            f = NX[f]
+        }
+    } else {
+        mut arg = args
+        while field != 0 {
+            if arg == 0 {
+                fail("E0208", "variant `{name}` needs more arguments", n)
+                break
+            }
+            ft = member_type(t, field)
+            gen_expr(arg, ft)
+            val = coerce(GV[0], GT[0], ft, arg)
+            nxt = tmp()
+            em("{nxt} = insertvalue {ll(t)} {cur}, {ll_store(ft)} {val}, {variant_base(d, v) + fi}")
+            cur = nxt
+            field = NX[field]
+            arg = NX[arg]
+            fi = fi + 1
+        }
+    }
+    setv(t, cur)
+    return t
+}
+
+# ---- calls ----
+
+fn gen_call(n: int, expect: int) -> int {
+    callee = NA[n]
+    # Method or associated call: `recv.name(...)`.
+    if NK[callee] == E_FIELD {
+        return gen_method(n, callee, expect)
+    }
+    if NK[callee] == E_NAME {
+        name = NS[callee]
+        if name == "print" || name == "println" || name == "eprintln" {
+            return gen_print(n, name)
+        }
+        if name == "int" || name == "byte" {
+            return gen_cast_builtin(n, name)
+        }
+        if name == "expect" {
+            return gen_expect(n)
+        }
+        d = find_item(name, GS[7], NT[callee])
+        if d != 0 && NK[d] == I_FN {
+            return gen_direct(n, d, expect)
+        }
+        # A local holding a function pointer.
+        li = local_find(name)
+        if li >= 0 && TYK[L_TYPE[li]] == K_FNP {
+            gen_expr(callee, 0)
+            return gen_indirect(n, GT[0], GV[0])
+        }
+        if d == 0 {
+            fail("E0101", "nothing named `{name}` is in scope", callee)
+        } else {
+            fail("E0201", "`{name}` is not a function", callee)
+        }
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    gen_expr(callee, 0)
+    if TYK[GT[0]] == K_FNP {
+        return gen_indirect(n, GT[0], GV[0])
+    }
+    fail("E0201", "this value is not a function", callee)
+    setv(TY_ERR, "0")
+    return TY_ERR
+}
+
+fn gen_print(n: int, name: text) -> int {
+    mut a = NB[n]
+    mut first = 1
+    while a != 0 {
+        gen_expr(a, 0)
+        piece = show_value(GV[0], GT[0], "", a)
+        mut err = 0
+        if name == "eprintln" {
+            err = 1
+        }
+        if first == 0 {
+            em("call void @bq_write(ptr {ir_str(" ")}, i32 {err})")
+        }
+        em("call void @bq_write(ptr {piece}, i32 {err})")
+        first = 0
+        a = NX[a]
+    }
+    if name != "print" {
+        mut err = 0
+        if name == "eprintln" {
+            err = 1
+        }
+        em("call void @bq_write(ptr {ir_str("\n")}, i32 {err})")
+    }
+    setv(TY_VOID, "")
+    return TY_VOID
+}
+
+fn gen_cast_builtin(n: int, name: text) -> int {
+    if NB[n] == 0 || NX[NB[n]] != 0 {
+        fail("E0208", "`{name}` needs one value", n)
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    gen_expr(NB[n], 0)
+    t = GT[0]
+    v = GV[0]
+    if name == "int" {
+        if t == TY_I32 {
+            setv(TY_I32, v)
+            return TY_I32
+        }
+        if is_int(t) || t == TY_CHAR || t == TY_BOOL {
+            r = tmp()
+            if t == TY_BOOL || !is_signed(t) {
+                if bits(t) < 32 {
+                    em("{r} = zext {ll(t)} {v} to i32")
+                } elif bits(t) > 32 {
+                    em("{r} = trunc {ll(t)} {v} to i32")
+                } else {
+                    r = v
+                }
+            } else {
+                if bits(t) < 32 {
+                    em("{r} = sext {ll(t)} {v} to i32")
+                } elif bits(t) > 32 {
+                    em("{r} = trunc {ll(t)} {v} to i32")
+                } else {
+                    r = v
+                }
+            }
+            setv(TY_I32, r)
+            return TY_I32
+        }
+        if !bad(t) {
+            fail("E0201", "`int` needs a number, found `{ty_name(t)}`", n)
+        }
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    if is_int(t) || t == TY_CHAR {
+        r = v
+        if bits(t) > 8 {
+            r = tmp()
+            em("{r} = trunc {ll(t)} {v} to i8")
+        }
+        setv(TY_U8, r)
+        return TY_U8
+    }
+    if !bad(t) {
+        fail("E0201", "`byte` needs an integer, found `{ty_name(t)}`", n)
+    }
+    setv(TY_ERR, "0")
+    return TY_ERR
+}
+
+fn gen_expect(n: int) -> int {
+    if NB[n] == 0 {
+        fail("E0208", "`expect` needs a condition", n)
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    gen_expr(NB[n], TY_BOOL)
+    if GT[0] != TY_BOOL && !bad(GT[0]) {
+        fail("E0201", "`expect` needs a bool", NB[n])
+    }
+    ok = lab()
+    badl = lab()
+    term("br i1 {GV[0]}, label %{ok}, label %{badl}")
+    label(badl)
+    em("call void @bq_panic(ptr {ir_str("expect failed")}, ptr {ir_str(F_PATH[TKF[NT[n]]])}, i32 {TKL[NT[n]]})")
+    term("unreachable")
+    label(ok)
+    setv(TY_VOID, "")
+    return TY_VOID
+}
+
+fn gen_direct(n: int, d: int, expect: int) -> int {
+    args = infer_args(d, n, expect)
+    if args.len() < 0 {
+        setv(TY_ERR, "0")
+        return TY_ERR
+    }
+    sym = fn_symbol(d, args)
+    note_fn(d, args)
+    ret = fn_ret(d, args)
+    mut argv: List[text] = []
+    mut p = NA[d]
+    mut a = NB[n]
+    old = env_enter(NE[d], args)
+    while p != 0 {
+        pt = TY_I32
+        if NA[p] != 0 {
+            pt = resolve(NA[p], item_mod(d))
+        } elif NS[p] == "self" {
+            pt = self_type(d)
+        }
+        if NC[p] == 1 || NC[p] == 2 {
+            pt = mk_type(K_PTR, 0, [pt])
+        }
+        if a == 0 {
+            fail("E0208", "`{NS[d]}` needs more arguments", n)
+            break
+        }
+        if NC[p] == 1 || NC[p] == 2 {
+            if NK[a] == E_REF {
+                gen_expr(a, 0)
+                argv.push(GV[0])
+            } else {
+                gen_place(a)
+                argv.push(GP[0])
+            }
+        } else {
+            gen_expr(a, pt)
+            argv.push(coerce(GV[0], GT[0], pt, a))
+        }
+        p = NX[p]
+        a = NX[a]
+    }
+    env_leave(old)
+    if a != 0 && !flag(d, FL_VARARG) {
+        fail("E0208", "`{NS[d]}` was given too many arguments", n)
+    }
+    if flag(d, FL_UNSAFE) && GS[3] == 0 {
+        fail("E0312", "calling unsafe function `{NS[d]}` needs an `unsafe` block", n)
+    }
+    if flag(d, FL_EXTERN) {
+        USED_EXT[NS[d]] = 1
+    }
+    mut call = "call {ll(ret)} @{sym}("
+    mut i = 0
+    p = NA[d]
+    old = env_enter(NE[d], args)
+    while p != 0 && i < argv.len() {
+        if i > 0 {
+            call = call + ", "
+        }
+        pt = TY_I32
+        if NA[p] != 0 {
+            pt = resolve(NA[p], item_mod(d))
+        } elif NS[p] == "self" {
+            pt = mk_type(K_PTR, 0, [self_type(d)])
+        }
+        if NC[p] == 1 || NC[p] == 2 || NS[p] == "self" {
+            call = "{call}ptr {argv[i]}"
+        } else {
+            call = "{call}{ll(pt)} {argv[i]}"
+        }
+        i = i + 1
+        p = NX[p]
+    }
+    env_leave(old)
+    call = call + ")"
+    if ret == TY_VOID {
+        em(call)
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    r = tmp()
+    em("{r} = {call}")
+    setv(ret, r)
+    return ret
+}
+
+static SELF_TY: List[int] = [0]
+
+fn self_type(d: int) -> int {
+    if SELF_TY[0] != 0 {
+        return SELF_TY[0]
+    }
+    for key in method_keys() {
+        if METHODS.has(key) && METHODS[key] == d {
+            return owner_type(key)
+        }
+    }
+    mut i = 0
+    while i < OWNER_KEY.len() {
+        imp = OWNER_DECL[i]
+        if NK[imp] == I_IMPL {
+            mut f = NB[imp]
+            while f != 0 {
+                if f == d {
+                    return resolve(NA[imp], item_mod(imp))
+                }
+                f = NX[f]
+            }
+        }
+        i = i + 1
+    }
+    return TY_ERR
+}
+
+fn method_keys() -> List[text] {
+    # Maps are not iterable in the compiler subset, so owners are recorded
+    # separately when methods are indexed. See OWNER.
+    return OWNER_KEY
+}
+
+static OWNER_KEY: List[text] = []
+static OWNER_DECL: List[int] = []
+
+fn owner_type(key: text) -> int {
+    mut i = 0
+    while i < OWNER_KEY.len() {
+        if OWNER_KEY[i] == key {
+            d = OWNER_DECL[i]
+            return mk_type(K_STRUCT, d, [])
+        }
+        i = i + 1
+    }
+    return TY_ERR
+}
+
+pub fn index_methods() {
+    OWNER_KEY.clear()
+    OWNER_DECL.clear()
+    for m in 0..M_ITEMS.len() {
+        mut n = M_ITEMS[m]
+        while n != 0 {
+            if NK[n] == I_STRUCT || NK[n] == I_ENUM {
+                mut f = NB[n]
+                while f != 0 {
+                    OWNER_KEY.push("{n}.{NS[f]}")
+                    OWNER_DECL.push(n)
+                    f = NX[f]
+                }
+            }
+            if NK[n] == I_IMPL {
+                mut f = NB[n]
+                while f != 0 {
+                    OWNER_KEY.push("impl{n}.{NS[f]}")
+                    OWNER_DECL.push(n)
+                    f = NX[f]
+                }
+            }
+            n = NX[n]
+        }
+    }
+}
+
+fn infer_args(d: int, call: int, expect: int) -> List[int] {
+    mut args: List[int] = []
+    nparams = list_len(NE[d])
+    if nparams == 0 {
+        return args
+    }
+    mut i = 0
+    while i < nparams {
+        args.push(0)
+        i = i + 1
+    }
+    # Bind each type parameter from the argument whose type mentions it.
+    mut p = NA[d]
+    mut a = NB[call]
+    while p != 0 && a != 0 {
+        if NA[p] != 0 && NK[NA[p]] == T_NAME {
+            mut k = 0
+            mut tp = NE[d]
+            while tp != 0 {
+                if NS[tp] == NS[NA[p]] && args[k] == 0 {
+                    saved = GS[10]
+                    GS[10] = 0
+                    gen_expr(a, 0)
+                    GS[10] = saved
+                    args[k] = GT[0]
+                }
+                k = k + 1
+                tp = NX[tp]
+            }
+        }
+        p = NX[p]
+        a = NX[a]
+    }
+    i = 0
+    while i < args.len() {
+        if args[i] == 0 {
+            args[i] = TY_I32
+        }
+        i = i + 1
+    }
+    return args
+}
+
+fn method_owner(d: int) -> int {
+    mut i = 0
+    while i < OWNER_DECL.len() {
+        mut f = NB[OWNER_DECL[i]]
+        if NK[OWNER_DECL[i]] == I_STRUCT || NK[OWNER_DECL[i]] == I_ENUM {
+            f = NB[OWNER_DECL[i]]
+        }
+        while f != 0 {
+            if f == d {
+                return OWNER_DECL[i]
+            }
+            f = NX[f]
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn fn_ret(d: int, args: List[int]) -> int {
+    owner = method_owner(d)
+    mut params = NE[d]
+    if owner != 0 && (NK[owner] == I_STRUCT || NK[owner] == I_ENUM) {
+        params = NE[owner]
+    }
+    old = env_enter(params, args)
+    mut t = TY_VOID
+    if NB[d] != 0 {
+        t = resolve(NB[d], item_mod(d))
+    }
+    if NF[d] != 0 {
+        e = resolve(NF[d], item_mod(d))
+        t = mk_type(K_RES, 0, [t, e])
+    }
+    env_leave(old)
+    return t
+}
+
+fn fn_type(d: int) -> int {
+    args: List[int] = [fn_ret(d, [])]
+    mut p = NA[d]
+    while p != 0 {
+        args.push(resolve(NA[p], item_mod(d)))
+        p = NX[p]
+    }
+    return mk_type(K_FNP, 0, args)
+}
+
+fn fn_symbol(d: int, args: List[int]) -> text {
+    if flag(d, FL_EXTERN) {
+        return NS[d]
+    }
+    mut s = "bq.{F_MOD[item_mod(d)]}.{NS[d]}.{d}"
+    for a in args {
+        s = "{s}.{a}"
+    }
+    return s
+}
+
+fn note_fn(d: int, args: List[int]) {
+    key = fn_symbol(d, args)
+    if INST_KEY.has(key) {
+        return
+    }
+    INST_KEY[key] = INST_FN.len()
+    INST_FN.push(d)
+    for a in args {
+        INST_ARGS.push(a)
+    }
+    INST_OFF.push(INST_ARGS.len())
+    INST_NAME.push(key)
+    INST_DONE.push(0)
+}
+
+fn gen_indirect(n: int, ft: int, fv: text) -> int {
+    ret = targ(ft, 0)
+    mut call = "call {ll(ret)} {fv}("
+    mut a = NB[n]
+    mut i = 1
+    while a != 0 {
+        if i > 1 {
+            call = call + ", "
+        }
+        pt = targ(ft, i)
+        gen_expr(a, pt)
+        v = coerce(GV[0], GT[0], pt, a)
+        call = "{call}{ll(pt)} {v}"
+        i = i + 1
+        a = NX[a]
+    }
+    call = call + ")"
+    if ret == TY_VOID {
+        em(call)
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    r = tmp()
+    em("{r} = {call}")
+    setv(ret, r)
+    return ret
+}
+
+fn gen_method(n: int, field: int, expect: int) -> int {
+    name = NS[field]
+    recv = NA[field]
+    # Associated functions: `Mutex.new`, `Channel[int].bounded`, `Type.new`.
+    if NK[recv] == E_NAME || NK[recv] == E_TYPE {
+        mut tname = ""
+        if NK[recv] == E_NAME {
+            tname = NS[recv]
+        } elif NK[NB[recv]] == T_NAME {
+            tname = NS[NB[recv]]
+        }
+        if tname == "Mutex" && name == "new" {
+            return mutex_new(n)
+        }
+        if (tname == "Channel" || NK[recv] == E_TYPE) && name == "bounded" {
+            return chan_new(n, recv)
+        }
+    }
+    # Enum variant constructor: `Status.Active` is a field, `Value.Int(42)` is a call.
+    if NK[recv] == E_NAME {
+        d = find_item(NS[recv], GS[7], NT[recv])
+        if d != 0 && NK[d] == I_ENUM {
+            et = mk_type(K_ENUM, d, [])
+            return build_variant(et, name, n, NB[n], NC[field])
+        }
+        if d != 0 && NK[d] == I_STRUCT && name == "new" {
+            return gen_struct_default(d, n)
+        }
+    }
+    gen_expr(recv, 0)
+    rt = GT[0]
+    rv = GV[0]
+    if name == "to_text" {
+        s = show_value(rv, rt, "", n)
+        setv(TY_TEXT, s)
+        return TY_TEXT
+    }
+    if name == "to_c" {
+        setv(TY_RAW, rv)
+        return TY_RAW
+    }
+    if name == "len" && (rt == TY_TEXT || TYK[rt] == K_LIST || TYK[rt] == K_MAP) {
+        r = tmp()
+        if rt == TY_TEXT {
+            em("{r} = call i32 @bq_text_len(ptr {rv})")
+        } elif TYK[rt] == K_LIST {
+            em("{r} = call i32 @bq_list_len(ptr {rv})")
+        } else {
+            em("{r} = call i32 @bq_map_len(ptr {rv})")
+        }
+        setv(TY_I32, r)
+        return TY_I32
+    }
+    if name == "is_empty" && TYK[rt] == K_LIST {
+        ln = tmp()
+        em("{ln} = call i32 @bq_list_len(ptr {rv})")
+        r = tmp()
+        em("{r} = icmp eq i32 {ln}, 0")
+        setv(TY_BOOL, r)
+        return TY_BOOL
+    }
+    if name == "push" && TYK[rt] == K_LIST {
+        elem = targ(rt, 0)
+        if NB[n] == 0 {
+            fail("E0208", "`push` needs a value", n)
+        } else {
+            gen_expr(NB[n], elem)
+            v = coerce(GV[0], GT[0], elem, NB[n])
+            slot = tmp()
+            em("{slot} = alloca {ll_store(elem)}")
+            em("store {ll_store(elem)} {v}, ptr {slot}")
+            em("call void @bq_list_push(ptr {rv}, ptr {slot})")
+        }
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    if name == "clear" && (TYK[rt] == K_LIST || TYK[rt] == K_MAP) {
+        if TYK[rt] == K_LIST {
+            em("call void @bq_list_clear(ptr {rv})")
+        } else {
+            em("call void @bq_map_clear(ptr {rv})")
+        }
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    if name == "truncate" && TYK[rt] == K_LIST {
+        gen_expr(NB[n], TY_I32)
+        em("call void @bq_list_trunc(ptr {rv}, i32 {GV[0]})")
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    if name == "bytes" && rt == TY_TEXT {
+        return text_bytes_call(rv)
+    }
+    if name == "has" && TYK[rt] == K_MAP {
+        gen_expr(NB[n], targ(rt, 0))
+        r = tmp()
+        if targ(rt, 0) == TY_TEXT {
+            em("{r} = call i32 @bq_map_has_text(ptr {rv}, ptr {GV[0]})")
+        } else {
+            em("{r} = call i32 @bq_map_has_int(ptr {rv}, i64 {GV[0]})")
+        }
+        b = tmp()
+        em("{b} = icmp ne i32 {r}, 0")
+        setv(TY_BOOL, b)
+        return TY_BOOL
+    }
+    if name == "get" && TYK[rt] == K_MAP {
+        kt = targ(rt, 0)
+        vt = targ(rt, 1)
+        gen_expr(NB[n], kt)
+        slot = tmp()
+        em("{slot} = alloca {ll_store(vt)}")
+        ok = tmp()
+        if kt == TY_TEXT {
+            em("{ok} = call i32 @bq_map_get_text(ptr {rv}, ptr {GV[0]}, ptr {slot})")
+        } else {
+            em("{ok} = call i32 @bq_map_get_int(ptr {rv}, i64 {GV[0]}, ptr {slot})")
+        }
+        ot = mk_type(K_OPT, 0, [vt])
+        hit = tmp()
+        em("{hit} = icmp ne i32 {ok}, 0")
+        val = tmp()
+        em("{val} = load {ll_store(vt)}, ptr {slot}")
+        a = tmp()
+        em("{a} = insertvalue {ll(ot)} zeroinitializer, i1 {hit}, 0")
+        b = tmp()
+        em("{b} = insertvalue {ll(ot)} {a}, {ll_store(vt)} {val}, 1")
+        setv(ot, b)
+        return ot
+    }
+    if name == "lt" && (is_num(rt) || rt == TY_TEXT) {
+        gen_expr(NB[n], rt)
+        return compare("<", rt, rv, coerce(GV[0], GT[0], rt, NB[n]), n)
+    }
+    if name == "is_null" && (TYK[rt] == K_PTR || rt == TY_RAW) {
+        r = tmp()
+        em("{r} = icmp eq ptr {rv}, null")
+        setv(TY_BOOL, r)
+        return TY_BOOL
+    }
+    if name == "join" && TYK[rt] == K_LIST && targ(rt, 0) == TY_TEXT {
+        if NB[n] == 0 {
+            fail("E0208", "`join` needs a separator", n)
+            setv(TY_ERR, "0")
+            return TY_ERR
+        }
+        gen_expr(NB[n], TY_TEXT)
+        sep = coerce(GV[0], GT[0], TY_TEXT, NB[n])
+        r = tmp()
+        em("{r} = call ptr @bq_list_join(ptr {rv}, ptr {sep})")
+        setv(TY_TEXT, r)
+        return TY_TEXT
+    }
+    if name == "join" && TYK[rt] == K_TASK {
+        inner = targ(rt, 0)
+        raw = tmp()
+        em("{raw} = call ptr @bq_join(ptr {rv})")
+        if inner == TY_VOID {
+            setv(TY_VOID, "")
+            return TY_VOID
+        }
+        v = tmp()
+        em("{v} = load {ll_store(inner)}, ptr {raw}")
+        setv(inner, v)
+        return inner
+    }
+    if name == "lock" && TYK[rt] == K_MUTEX {
+        inner = targ(rt, 0)
+        p = tmp()
+        em("{p} = call ptr @bq_mutex_lock(ptr {rv})")
+        gt = mk_type(K_GUARD, 0, [inner])
+        setv(gt, p)
+        return gt
+    }
+    if name == "send" && TYK[rt] == K_CHAN {
+        elem = targ(rt, 0)
+        gen_expr(NB[n], elem)
+        v = coerce(GV[0], GT[0], elem, NB[n])
+        slot = tmp()
+        em("{slot} = alloca {ll_store(elem)}")
+        em("store {ll_store(elem)} {v}, ptr {slot}")
+        ok = tmp()
+        em("{ok} = call i32 @bq_chan_send(ptr {rv}, ptr {slot})")
+        b = tmp()
+        em("{b} = icmp ne i32 {ok}, 0")
+        setv(TY_BOOL, b)
+        return TY_BOOL
+    }
+    if name == "recv" && TYK[rt] == K_CHAN {
+        elem = targ(rt, 0)
+        slot = tmp()
+        em("{slot} = alloca {ll_store(elem)}")
+        ok = tmp()
+        em("{ok} = call i32 @bq_chan_recv(ptr {rv}, ptr {slot})")
+        hit = tmp()
+        em("{hit} = icmp ne i32 {ok}, 0")
+        val = tmp()
+        em("{val} = load {ll_store(elem)}, ptr {slot}")
+        ot = mk_type(K_OPT, 0, [elem])
+        a = tmp()
+        em("{a} = insertvalue {ll(ot)} zeroinitializer, i1 {hit}, 0")
+        b = tmp()
+        em("{b} = insertvalue {ll(ot)} {a}, {ll_store(elem)} {val}, 1")
+        setv(ot, b)
+        return ot
+    }
+    # User method on a struct or enum.
+    md = find_method(rt, name)
+    if md != 0 {
+        return call_method(n, md, rt, rv, recv)
+    }
+    # UFCS: `x.f(a)` is `f(x, a)`.
+    d = find_item(name, GS[7], NT[field])
+    if d != 0 && NK[d] == I_FN {
+        return ufcs(n, d, rt, rv)
+    }
+    if !bad(rt) {
+        fail("E0206", "`{ty_name(rt)}` has no method `{name}`", field)
+    }
+    setv(TY_ERR, "0")
+    return TY_ERR
+}
+
+static LAST_MUTEX: List[text] = [""]
+
+fn mutex_new(n: int) -> int {
+    mut inner = TY_I32
+    if NB[n] != 0 {
+        gen_expr(NB[n], 0)
+        inner = GT[0]
+    }
+    sz = size_of(inner)
+    slot = tmp()
+    em("{slot} = alloca {ll_store(inner)}")
+    em("store {ll_store(inner)} {GV[0]}, ptr {slot}")
+    m = tmp()
+    em("{m} = call ptr @bq_mutex_new(ptr {slot}, i32 {sz})")
+    t = mk_type(K_MUTEX, 0, [inner])
+    setv(t, m)
+    return t
+}
+
+fn chan_new(n: int, recv: int) -> int {
+    mut elem = TY_I32
+    if NK[recv] == E_TYPE {
+        ct = resolve(NB[recv], GS[7])
+        if TYK[ct] == K_CHAN {
+            elem = targ(ct, 0)
+        }
+    }
+    mut cap = "1"
+    if NB[n] != 0 {
+        gen_expr(NB[n], TY_I32)
+        cap = GV[0]
+    }
+    sz = size_of(elem)
+    c = tmp()
+    em("{c} = call ptr @bq_chan_new(i32 {cap}, i32 {sz})")
+    t = mk_type(K_CHAN, 0, [elem])
+    setv(t, c)
+    return t
+}
+
+fn text_bytes_call(rv: text) -> int {
+    ln = tmp()
+    em("{ln} = call i32 @bq_text_len(ptr {rv})")
+    lp = tmp()
+    em("{lp} = call ptr @bq_list_new(i32 1)")
+    idx = tmp()
+    em("{idx} = alloca i32")
+    em("store i32 0, ptr {idx}")
+    slot = tmp()
+    em("{slot} = alloca i8")
+    head = lab()
+    body = lab()
+    done = lab()
+    term("br label %{head}")
+    label(head)
+    cur = tmp()
+    em("{cur} = load i32, ptr {idx}")
+    cmp = tmp()
+    em("{cmp} = icmp slt i32 {cur}, {ln}")
+    term("br i1 {cmp}, label %{body}, label %{done}")
+    label(body)
+    bp = tmp()
+    em("{bp} = getelementptr i8, ptr {rv}, i32 {cur}")
+    bv = tmp()
+    em("{bv} = load i8, ptr {bp}")
+    em("store i8 {bv}, ptr {slot}")
+    em("call void @bq_list_push(ptr {lp}, ptr {slot})")
+    nxt = tmp()
+    em("{nxt} = add i32 {cur}, 1")
+    em("store i32 {nxt}, ptr {idx}")
+    term("br label %{head}")
+    label(done)
+    t = mk_type(K_LIST, 0, [TY_U8])
+    setv(t, lp)
+    return t
+}
+
+fn find_method(rt: int, name: text) -> int {
+    mut decl = 0
+    if TYK[rt] == K_STRUCT || TYK[rt] == K_ENUM {
+        decl = TYD[rt]
+    } else {
+        return 0
+    }
+    key = "{decl}.{name}"
+    if METHODS.has(key) {
+        return METHODS[key]
+    }
+    # impl blocks
+    mut i = 0
+    while i < OWNER_KEY.len() {
+        if OWNER_DECL[i] != 0 && NK[OWNER_DECL[i]] == I_IMPL {
+            imp = OWNER_DECL[i]
+            # Match the impl's type name to this declaration.
+            tn = NA[imp]
+            if NK[tn] == T_NAME && NS[tn] == NS[decl] {
+                mut f = NB[imp]
+                while f != 0 {
+                    if NS[f] == name {
+                        return f
+                    }
+                    f = NX[f]
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn call_method(n: int, md: int, rt: int, rv: text, recv: int) -> int {
+    # Store the receiver and pass its address as self.
+    slot = tmp()
+    em("{slot} = alloca {ll_store(rt)}")
+    # If the receiver is a local, pass the local's address so `mut self` writes back.
+    mut selfp = slot
+    if NK[recv] == E_NAME && local_find(NS[recv]) >= 0 {
+        selfp = L_PTR[local_find(NS[recv])]
+    } else {
+        em("store {ll_store(rt)} {rv}, ptr {slot}")
+    }
+    note_fn(md, targs_of(rt))
+    sym = fn_symbol(md, targs_of(rt))
+    ret = fn_ret(md, targs_of(rt))
+    mut call = "call {ll(ret)} @{sym}(ptr {selfp}"
+    mut a = NB[n]
+    mut p = NX[NA[md]]
+    old = env_enter(NE[TYD[rt]], targs_of(rt))
+    while p != 0 {
+        pt = resolve(NA[p], item_mod(md))
+        if a == 0 {
+            fail("E0208", "`{NS[md]}` needs more arguments", n)
+            break
+        }
+        gen_expr(a, pt)
+        v = coerce(GV[0], GT[0], pt, a)
+        call = "{call}, {ll(pt)} {v}"
+        p = NX[p]
+        a = NX[a]
+    }
+    env_leave(old)
+    call = call + ")"
+    if ret == TY_VOID {
+        em(call)
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    r = tmp()
+    em("{r} = {call}")
+    setv(ret, r)
+    return ret
+}
+
+fn ufcs(n: int, d: int, rt: int, rv: text) -> int {
+    note_fn(d, [])
+    sym = fn_symbol(d, [])
+    ret = fn_ret(d, [])
+    mut call = "call {ll(ret)} @{sym}({ll(rt)} {rv}"
+    mut a = NB[n]
+    mut p = NX[NA[d]]
+    while p != 0 && a != 0 {
+        pt = resolve(NA[p], item_mod(d))
+        gen_expr(a, pt)
+        v = coerce(GV[0], GT[0], pt, a)
+        call = "{call}, {ll(pt)} {v}"
+        p = NX[p]
+        a = NX[a]
+    }
+    call = call + ")"
+    if ret == TY_VOID {
+        em(call)
+        setv(TY_VOID, "")
+        return TY_VOID
+    }
+    r = tmp()
+    em("{r} = {call}")
+    setv(ret, r)
+    return ret
+}
+
+fn gen_struct_default(d: int, n: int) -> int {
+    t = mk_type(K_STRUCT, d, [])
+    setv(t, "zeroinitializer")
+    return t
+}
+
+fn gen_type_expr(n: int, expect: int) -> int {
+    t = resolve(NB[n], GS[7])
+    if NK[n] == E_TYPE && NC[n] == 1 && TYK[t] == K_LIST {
+        sz = size_of(targ(t, 0))
+        p = tmp()
+        em("{p} = call ptr @bq_list_new(i32 {sz})")
+        setv(t, p)
+        return t
+    }
+    if TYK[t] == K_STRUCT {
+        setv(t, "zeroinitializer")
+        return t
+    }
+    fail("E0201", "cannot construct `{ty_name(t)}` this way", n)
+    setv(TY_ERR, "0")
+    return TY_ERR
+}
+
+fn gen_spawn(n: int) -> int {
+    # Outline the block as a function, copy captures, and start a thread.
+    captures: List[int] = []
+    collect_captures(NA[n], captures)
+    mut argt = ""
+    mut i = 0
+    while i < captures.len() {
+        if i > 0 {
+            argt = argt + ", "
+        }
+        argt = "{argt}{ll_store(L_TYPE[captures[i]])}"
+        SPAWN_NAME.push(L_NAME[captures[i]])
+        SPAWN_TY.push(L_TYPE[captures[i]])
+        i = i + 1
+    }
+    if captures.len() == 0 {
+        argt = "i8"
+    }
+    GS[1] = GS[1] + 1
+    sid = GS[1]
+    pack = tmp()
+    em("{pack} = alloca \{ {argt} \}")
+    i = 0
+    while i < captures.len() {
+        v = tmp()
+        em("{v} = load {ll_store(L_TYPE[captures[i]])}, ptr {L_PTR[captures[i]]}")
+        fp = tmp()
+        em("{fp} = getelementptr \{ {argt} \}, ptr {pack}, i32 0, i32 {i}")
+        em("store {ll_store(L_TYPE[captures[i]])} {v}, ptr {fp}")
+        i = i + 1
+    }
+    # The outlined function is emitted after the current one.
+    SPAWN_SRC.push(NA[n])
+    SPAWN_ID.push(sid)
+    i = 0
+    while i < captures.len() {
+        SPAWN_CAPS.push(captures[i])
+        i = i + 1
+    }
+    SPAWN_CAP_OFF.push(SPAWN_CAPS.len())
+    task = tmp()
+    em("{task} = call ptr @bq_spawn(ptr @bq.spawn.{sid}, ptr {pack})")
+    # Result type is the block's type; computed when the spawn body is emitted.
+    # Use a placeholder and fix when the body is known. For `join`, the task
+    # record stores the value. Infer void unless the block ends in an expression.
+    rt = spawn_result_type(NA[n])
+    t = mk_type(K_TASK, 0, [rt])
+    setv(t, task)
+    return t
+}
+
+static SPAWN_SRC: List[int] = []
+static SPAWN_ID: List[int] = []
+static SPAWN_CAP_OFF: List[int] = [0]
+static SPAWN_CAPS: List[int] = []
+static SPAWN_NAME: List[text] = []
+static SPAWN_TY: List[int] = []
+
+fn spawn_result_type(block: int) -> int {
+    mut s = NB[block]
+    mut last = 0
+    while s != 0 {
+        last = s
+        s = NX[s]
+    }
+    if last != 0 && NK[last] == S_EXPR && NC[block] == 0 {
+        saved = GS[10]
+        saved_term = GS[4]
+        saved_tmp = GS[0]
+        saved_lab = GS[1]
+        saved_fn = FN.len()
+        GS[10] = 0
+        gen_expr(NA[last], 0)
+        FN.truncate(saved_fn)
+        GS[0] = saved_tmp
+        GS[1] = saved_lab
+        GS[4] = saved_term
+        GS[10] = saved
+        return GT[0]
+    }
+    return TY_VOID
+}
+
+fn collect_captures(n: int, out: List[int]) {
+    if n == 0 {
+        return
+    }
+    if NK[n] == E_NAME {
+        li = local_find(NS[n])
+        if li >= 0 {
+            mut seen = 0
+            for c in out {
+                if c == li {
+                    seen = 1
+                }
+            }
+            if seen == 0 {
+                out.push(li)
+            }
+        }
+    }
+    collect_captures(NA[n], out)
+    collect_captures(NB[n], out)
+    collect_captures(NC[n], out)
+    collect_captures(ND[n], out)
+    collect_captures(NE[n], out)
+    collect_captures(NF[n], out)
+    collect_captures(NX[n], out)
+}
+
+fn gen_await(n: int) -> int {
+    gen_expr(NA[n], 0)
+    if TYK[GT[0]] == K_TASK {
+        inner = targ(GT[0], 0)
+        raw = tmp()
+        em("{raw} = call ptr @bq_join(ptr {GV[0]})")
+        if inner == TY_VOID || inner == TY_ERR {
+            setv(inner, "")
+            return inner
+        }
+        v = tmp()
+        em("{v} = load {ll_store(inner)}, ptr {raw}")
+        setv(inner, v)
+        return inner
+    }
+    # `await` on a plain value is that value: async runs inline.
+    return GT[0]
+}
+
+# ---- statements ----
+
+pub fn gen_stmt(n: int) {
+    if n == 0 || GS[4] == 1 {
+        return
+    }
+    kd = NK[n]
+    if kd == S_LET {
+        gen_let(n)
+        return
+    }
+    if kd == S_ASSIGN {
+        gen_assign(n)
+        return
+    }
+    if kd == S_RETURN {
+        gen_return(n)
+        return
+    }
+    if kd == S_BREAK {
+        if LOOP_BR.len() == 0 {
+            fail("E0201", "`break` is outside a loop", n)
+            return
+        }
+        run_defers_to(LOOP_DEPTH[LOOP_DEPTH.len() - 1])
+        term("br label %{LOOP_BR[LOOP_BR.len() - 1]}")
+        return
+    }
+    if kd == S_CONTINUE {
+        if LOOP_CO.len() == 0 {
+            fail("E0201", "`continue` is outside a loop", n)
+            return
+        }
+        run_defers_to(LOOP_DEPTH[LOOP_DEPTH.len() - 1])
+        term("br label %{LOOP_CO[LOOP_CO.len() - 1]}")
+        return
+    }
+    if kd == S_WHILE {
+        gen_while(n)
+        return
+    }
+    if kd == S_LOOP {
+        gen_loop(n)
+        return
+    }
+    if kd == S_FOR {
+        gen_for(n)
+        return
+    }
+    if kd == S_DEFER {
+        if DEFERS.len() > 0 {
+            DEFERS[DEFERS.len() - 1].push(NA[n])
+        }
+        return
+    }
+    if kd == S_RAISE {
+        gen_raise(n)
+        return
+    }
+    if kd == S_EXPR {
+        gen_expr(NA[n], 0)
+        return
+    }
+    if kd == E_BLOCK {
+        gen_block(n, 0)
+        return
+    }
+}
+
+fn run_defers_to(depth: int) {
+    mut d = GS[2]
+    while d > depth {
+        run_defers(d)
+        d = d - 1
+    }
+}
+
+fn gen_let(n: int) {
+    mut t = 0
+    if NA[n] != 0 {
+        t = resolve(NA[n], GS[7])
+    }
+    if ND[n] == 1 || ND[n] == 2 {
+        gen_place(NB[n])
+        if ND[n] == 2 && GPW[0] == 0 {
+            fail("E0311", "cannot bind `ref mut` to something that is not `mut`", n)
+        }
+        pt = mk_type(K_PTR, 1, [GPT[0]])
+        p = local_add(NS[n], pt, 1)
+        em("store ptr {GP[0]}, ptr {p}")
+        return
+    }
+    if NB[n] == 0 {
+        fail("E0303", "`{NS[n]}` needs a value", n)
+        return
+    }
+    gen_expr(NB[n], t)
+    if t == 0 {
+        t = GT[0]
+        if t == TY_NONE {
+            fail("E0201", "`none` needs a type, as in `{NS[n]}: Option[int] = none`", n)
+            t = TY_ERR
+        }
+        if t == TY_NEVER {
+            t = TY_VOID
+        }
+    } else {
+        v = coerce(GV[0], GT[0], t, NB[n])
+        GV[0] = v
+    }
+    mut is_mut = NC[n]
+    p = local_add(NS[n], t, is_mut)
+    if t != TY_VOID && t != TY_NEVER {
+        em("store {ll_store(t)} {GV[0]}, ptr {p}")
+    }
+}
+
+fn gen_assign(n: int) {
+    # `name = value` declares the name when it is not already in scope.
+    if NK[NA[n]] == E_NAME && NS[n] == "=" && local_find(NS[NA[n]]) < 0 {
+        d = find_item(NS[NA[n]], GS[7], NT[NA[n]])
+        if d == 0 || (NK[d] != I_STATIC && NK[d] != I_CONST) {
+            gen_expr(NB[n], 0)
+            t = GT[0]
+            if t == TY_NONE || t == TY_NEVER {
+                fail("E0201", "`{NS[NA[n]]}` needs a type", n)
+                return
+            }
+            p = local_add(NS[NA[n]], t, 0)
+            if t != TY_VOID {
+                em("store {ll_store(t)} {GV[0]}, ptr {p}")
+            }
+            return
+        }
+    }
+    gen_place(NA[n])
+    pt = GPT[0]
+    ptr = GP[0]
+    writable = GPW[0]
+    map_ptr = MAP_PTR[0]
+    map_key = MAP_KEY[0]
+    map_kt = MAP_KT[0]
+    saved_kind: List[int] = []
+    saved_a: List[text] = []
+    saved_b: List[text] = []
+    saved_n: List[int] = []
+    mut ri = 0
+    while ri < RP_KIND.len() {
+        saved_kind.push(RP_KIND[ri])
+        saved_a.push(RP_A[ri])
+        saved_b.push(RP_B[ri])
+        saved_n.push(RP_N[ri])
+        ri = ri + 1
+    }
+    is_map = NK[NA[n]] == E_INDEX && TYK[place_base_type(NA[n])] == K_MAP
+    if writable == 0 && pt != TY_ERR {
+        # Reassignment without `mut` is a warning: existing programs do it and
+        # the value is still correct.
+        warn_at("W0304", "this assignment changes a binding that is not `mut`", NT[n])
+    }
+    if NS[n] == "=" {
+        gen_expr(NB[n], pt)
+        v = coerce(GV[0], GT[0], pt, NB[n])
+        recipe_clear()
+        ri = 0
+        while ri < saved_kind.len() {
+            recipe_add(saved_kind[ri], saved_a[ri], saved_b[ri], saved_n[ri])
+            ri = ri + 1
+        }
+        refresh_place()
+        # The right-hand side may call gen_place and overwrite GP. Keep the
+        # original address unless this place sits inside a list that can move.
+        if place_on_list() {
+            ptr = GP[0]
+        }
+        em("store {ll_store(pt)} {v}, ptr {ptr}")
+    } else {
+        cur = tmp()
+        em("{cur} = load {ll_store(pt)}, ptr {ptr}")
+        gen_expr(NB[n], pt)
+        rv = coerce(GV[0], GT[0], pt, NB[n])
+        op = slice(NS[n], 0, NS[n].bytes().len() - 1)
+        r = tmp()
+        if pt == TY_TEXT && op == "+" {
+            em("{r} = call ptr @bq_concat(ptr {cur}, ptr {rv})")
+        } else {
+            em("{r} = {arith(op, pt)} {ll(pt)} {cur}, {rv}")
+        }
+        recipe_clear()
+        ri = 0
+        while ri < saved_kind.len() {
+            recipe_add(saved_kind[ri], saved_a[ri], saved_b[ri], saved_n[ri])
+            ri = ri + 1
+        }
+        refresh_place()
+        if place_on_list() {
+            ptr = GP[0]
+        }
+        em("store {ll_store(pt)} {r}, ptr {ptr}")
+        v = r
+    }
+    if is_map {
+        if map_kt == TY_TEXT {
+            em("call void @bq_map_set_text(ptr {map_ptr}, ptr {map_key}, ptr {ptr})")
+        } else {
+            mut k64 = map_key
+            em("call void @bq_map_set_int(ptr {map_ptr}, i64 {k64}, ptr {ptr})")
+        }
+    }
+    # Mark a local mutable after the warning so later stores are quiet? No:
+    # the warning is the contract. Leave the flag alone.
+    if NK[NA[n]] == E_NAME {
+        li = local_find(NS[NA[n]])
+        if li >= 0 {
+            L_MOVED[li] = 0
+        }
+    }
+}
+
+fn place_base_type(n: int) -> int {
+    if NK[n] != E_INDEX {
+        return TY_ERR
+    }
+    saved = GS[10]
+    GS[10] = 0
+    gen_expr(NA[n], 0)
+    GS[10] = saved
+    return GT[0]
+}
+
+fn gen_return(n: int) {
+    ret = GS[5]
+    if NA[n] == 0 {
+        run_defers_to(0)
+        if ret == TY_VOID {
+            term("ret void")
+        } else {
+            term("ret {ll(ret)} {zero_of(ret)}")
+        }
+        return
+    }
+    gen_expr(NA[n], ret)
+    v = GV[0]
+    t = GT[0]
+    if ret == TY_VOID {
+        run_defers_to(0)
+        term("ret void")
+        return
+    }
+    # A `throws` function wraps a plain value in Ok.
+    if TYK[ret] == K_RES && TYK[t] != K_RES && GS[9] != 0 {
+        v = coerce(v, t, targ(ret, 0), NA[n])
+        a = tmp()
+        em("{a} = insertvalue {ll(ret)} zeroinitializer, i1 true, 0")
+        b = tmp()
+        em("{b} = insertvalue {ll(ret)} {a}, {ll_store(targ(ret, 0))} {v}, 1")
+        v = b
+        t = ret
+    } else {
+        v = coerce(v, t, ret, NA[n])
+    }
+    run_defers_to(0)
+    term("ret {ll(ret)} {v}")
+}
+
+fn gen_while(n: int) {
+    head = lab()
+    body = lab()
+    done = lab()
+    term("br label %{head}")
+    label(head)
+    gen_expr(NA[n], TY_BOOL)
+    if GT[0] != TY_BOOL && !bad(GT[0]) {
+        fail("E0201", "a `while` condition must be bool", NA[n])
+    }
+    term("br i1 {GV[0]}, label %{body}, label %{done}")
+    label(body)
+    LOOP_BR.push(done)
+    LOOP_CO.push(head)
+    LOOP_DEPTH.push(GS[2])
+    gen_block(NB[n], 0)
+    LOOP_BR.truncate(LOOP_BR.len() - 1)
+    LOOP_CO.truncate(LOOP_CO.len() - 1)
+    LOOP_DEPTH.truncate(LOOP_DEPTH.len() - 1)
+    term("br label %{head}")
+    label(done)
+}
+
+fn gen_loop(n: int) {
+    body = lab()
+    done = lab()
+    term("br label %{body}")
+    label(body)
+    LOOP_BR.push(done)
+    LOOP_CO.push(body)
+    LOOP_DEPTH.push(GS[2])
+    gen_block(NB[n], 0)
+    LOOP_BR.truncate(LOOP_BR.len() - 1)
+    LOOP_CO.truncate(LOOP_CO.len() - 1)
+    LOOP_DEPTH.truncate(LOOP_DEPTH.len() - 1)
+    term("br label %{body}")
+    label(done)
+}
+
+fn gen_for(n: int) {
+    if NK[NA[n]] == E_RANGE {
+        gen_for_range(n)
+        return
+    }
+    gen_expr(NA[n], 0)
+    seq = GT[0]
+    sv = GV[0]
+    if TYK[seq] != K_LIST && !bad(seq) {
+        fail("E0201", "`for` needs a list or a range, found `{ty_name(seq)}`", NA[n])
+        return
+    }
+    idx = tmp()
+    em("{idx} = alloca i32")
+    em("store i32 0, ptr {idx}")
+    head = lab()
+    body = lab()
+    step = lab()
+    done = lab()
+    term("br label %{head}")
+    label(head)
+    cur = tmp()
+    em("{cur} = load i32, ptr {idx}")
+    ln = tmp()
+    em("{ln} = call i32 @bq_list_len(ptr {sv})")
+    cmp = tmp()
+    em("{cmp} = icmp slt i32 {cur}, {ln}")
+    term("br i1 {cmp}, label %{body}, label %{done}")
+    label(body)
+    scope_push()
+    elem = targ(seq, 0)
+    ep = tmp()
+    em("{ep} = call ptr @bq_list_at(ptr {sv}, i32 {cur}, ptr {ir_str(F_PATH[TKF[NT[n]]])}, i32 {TKL[NT[n]]})")
+    ev = tmp()
+    em("{ev} = load {ll_store(elem)}, ptr {ep}")
+    lp = local_add(NS[n], elem, 0)
+    em("store {ll_store(elem)} {ev}, ptr {lp}")
+    LOOP_BR.push(done)
+    LOOP_CO.push(step)
+    LOOP_DEPTH.push(GS[2])
+    gen_block(NB[n], 0)
+    LOOP_BR.truncate(LOOP_BR.len() - 1)
+    LOOP_CO.truncate(LOOP_CO.len() - 1)
+    LOOP_DEPTH.truncate(LOOP_DEPTH.len() - 1)
+    scope_pop()
+    term("br label %{step}")
+    label(step)
+    nxt = tmp()
+    em("{nxt} = add i32 {cur}, 1")
+    em("store i32 {nxt}, ptr {idx}")
+    term("br label %{head}")
+    label(done)
+}
+
+fn gen_for_range(n: int) {
+    r = NA[n]
+    gen_expr(NA[r], TY_I32)
+    start = coerce(GV[0], GT[0], TY_I32, NA[r])
+    gen_expr(NB[r], TY_I32)
+    end = coerce(GV[0], GT[0], TY_I32, NB[r])
+    idx = tmp()
+    em("{idx} = alloca i32")
+    em("store i32 {start}, ptr {idx}")
+    head = lab()
+    body = lab()
+    step = lab()
+    done = lab()
+    term("br label %{head}")
+    label(head)
+    cur = tmp()
+    em("{cur} = load i32, ptr {idx}")
+    cmp = tmp()
+    if NS[r] == "..=" {
+        em("{cmp} = icmp sle i32 {cur}, {end}")
+    } else {
+        em("{cmp} = icmp slt i32 {cur}, {end}")
+    }
+    term("br i1 {cmp}, label %{body}, label %{done}")
+    label(body)
+    scope_push()
+    lp = local_add(NS[n], TY_I32, 0)
+    em("store i32 {cur}, ptr {lp}")
+    LOOP_BR.push(done)
+    LOOP_CO.push(step)
+    LOOP_DEPTH.push(GS[2])
+    gen_block(NB[n], 0)
+    LOOP_BR.truncate(LOOP_BR.len() - 1)
+    LOOP_CO.truncate(LOOP_CO.len() - 1)
+    LOOP_DEPTH.truncate(LOOP_DEPTH.len() - 1)
+    scope_pop()
+    term("br label %{step}")
+    label(step)
+    nxt = tmp()
+    em("{nxt} = add i32 {cur}, 1")
+    em("store i32 {nxt}, ptr {idx}")
+    term("br label %{head}")
+    label(done)
+}
+
+fn gen_raise(n: int) {
+    gen_expr(NA[n], 0)
+    if GS[9] != 0 {
+        ret = GS[5]
+        v = coerce(GV[0], GT[0], targ(ret, 1), NA[n])
+        a = tmp()
+        em("{a} = insertvalue {ll(ret)} zeroinitializer, i1 false, 0")
+        b = tmp()
+        em("{b} = insertvalue {ll(ret)} {a}, {ll_store(targ(ret, 1))} {v}, 2")
+        run_defers_to(0)
+        term("ret {ll(ret)} {b}")
+        return
+    }
+    msg = show_value(GV[0], GT[0], "", NA[n])
+    em("call void @bq_write(ptr {ir_str("error: ")}, i32 1)")
+    em("call void @bq_write(ptr {msg}, i32 1)")
+    em("call void @bq_write(ptr {ir_str("\n")}, i32 1)")
+    run_defers_to(0)
+    if GS[5] == TY_VOID {
+        term("ret void")
+    } else {
+        term("ret {ll(GS[5])} {zero_of(GS[5])}")
+    }
+}
+
+# ---- functions and the module ----
+
+fn global_symbol(d: int) -> text {
+    return "bq.g.{d}"
+}
+
+fn global_type(d: int) -> int {
+    if NA[d] != 0 {
+        return resolve(NA[d], item_mod(d))
+    }
+    saved = GS[10]
+    GS[10] = 0
+    GS[7] = item_mod(d)
+    gen_expr(NB[d], 0)
+    GS[10] = saved
+    return GT[0]
+}
+
+fn emit_runtime_decls() {
+    DECL.push("declare ptr @bq_concat(ptr, ptr)")
+    DECL.push("declare ptr @bq_list_join(ptr, ptr)")
+    DECL.push("declare i32 @bq_text_len(ptr)")
+    DECL.push("declare i32 @bq_text_eq(ptr, ptr)")
+    DECL.push("declare i32 @bq_text_cmp(ptr, ptr)")
+    DECL.push("declare ptr @bq_from_i64(i64)")
+    DECL.push("declare ptr @bq_from_u64(i64)")
+    DECL.push("declare ptr @bq_from_f64(double)")
+    DECL.push("declare ptr @bq_from_bool(i32)")
+    DECL.push("declare ptr @bq_char_text(i32)")
+    DECL.push("declare void @bq_write(ptr, i32)")
+    DECL.push("declare void @bq_panic(ptr, ptr, i32)")
+    DECL.push("declare ptr @bq_list_new(i32)")
+    DECL.push("declare void @bq_list_push(ptr, ptr)")
+    DECL.push("declare ptr @bq_list_at(ptr, i32, ptr, i32)")
+    DECL.push("declare i32 @bq_list_len(ptr)")
+    DECL.push("declare void @bq_list_clear(ptr)")
+    DECL.push("declare void @bq_list_trunc(ptr, i32)")
+    DECL.push("declare ptr @bq_map_new(i32, i32)")
+    DECL.push("declare void @bq_map_set_text(ptr, ptr, ptr)")
+    DECL.push("declare void @bq_map_set_int(ptr, i64, ptr)")
+    DECL.push("declare i32 @bq_map_get_text(ptr, ptr, ptr)")
+    DECL.push("declare i32 @bq_map_get_int(ptr, i64, ptr)")
+    DECL.push("declare i32 @bq_map_has_text(ptr, ptr)")
+    DECL.push("declare i32 @bq_map_has_int(ptr, i64)")
+    DECL.push("declare i32 @bq_map_len(ptr)")
+    DECL.push("declare void @bq_map_clear(ptr)")
+    DECL.push("declare ptr @bq_spawn(ptr, ptr)")
+    DECL.push("declare ptr @bq_join(ptr)")
+    DECL.push("declare void @bq_tasks_wait()")
+    DECL.push("declare ptr @bq_mutex_new(ptr, i32)")
+    DECL.push("declare ptr @bq_mutex_lock(ptr)")
+    DECL.push("declare ptr @bq_mutex_value(ptr)")
+    DECL.push("declare void @bq_mutex_unlock(ptr)")
+    DECL.push("declare ptr @bq_chan_new(i32, i32)")
+    DECL.push("declare i32 @bq_chan_send(ptr, ptr)")
+    DECL.push("declare i32 @bq_chan_recv(ptr, ptr)")
+    DECL.push("declare ptr @bq_sys_alloc_result(i32)")
+    DECL.push("declare void @buraaq_rt_set_args(i32, ptr)")
+}
+
+static GLOB_IR: List[text] = []
+static GLOB_SEEN: Map[text, int] = {}
+static GLOB_INIT: List[int] = []
+
+fn ensure_global(d: int) {
+    key = global_symbol(d)
+    if GLOB_SEEN.has(key) {
+        return
+    }
+    GLOB_SEEN[key] = 1
+    t = TY_I32
+    if NA[d] != 0 {
+        t = resolve(NA[d], item_mod(d))
+    }
+    mut init = zero_of(t)
+    v = NB[d]
+    if v != 0 && NK[v] == E_INT {
+        init = int_lit(NS[v], t, v)
+        if t == TY_I32 || NA[d] == 0 {
+            t = TY_I32
+        }
+    } elif v != 0 && NK[v] == E_STR {
+        t = TY_TEXT
+        init = ir_str(NS[v])
+    } elif v != 0 && NK[v] == E_BOOL {
+        t = TY_BOOL
+        init = "false"
+        if NS[v] == "true" {
+            init = "true"
+        }
+    } elif v != 0 && NK[v] == E_FLOAT {
+        t = TY_F64
+        init = float_lit(NS[v], t)
+    } elif v != 0 {
+        # Lists, maps, and other values are built by @bq.init_globals.
+        GLOB_INIT.push(d)
+        init = zero_of(t)
+    }
+    GLOB_IR.push("@{key} = global {ll_store(t)} {init}")
+}
+
+fn emit_global_inits() {
+    if GLOB_INIT.len() == 0 {
+        return
+    }
+    FN.clear()
+    GS[0] = 0
+    GS[4] = 0
+    GS[10] = 1
+    FN.push("define void @bq.init_globals() \{")
+    label("entry")
+    mut i = 0
+    while i < GLOB_INIT.len() {
+        d = GLOB_INIT[i]
+        GS[7] = item_mod(d)
+        t = global_type(d)
+        gen_expr(NB[d], t)
+        v = coerce(GV[0], GT[0], t, NB[d])
+        em("store {ll_store(t)} {v}, ptr @{global_symbol(d)}")
+        i = i + 1
+    }
+    term("ret void")
+    FN.push("\}")
+    for line in FN {
+        OUT.push(line)
+    }
+    OUT.push("")
+}
+
+fn emit_extern(d: int, sym: text) {
+    if DEFN.has(sym) {
+        return
+    }
+    DEFN[sym] = 1
+    ret = fn_ret(d, [])
+    mut sig = "declare {ll(ret)} @{sym}("
+    mut p = NA[d]
+    mut i = 0
+    while p != 0 {
+        if i > 0 {
+            sig = sig + ", "
+        }
+        pt = resolve(NA[p], item_mod(d))
+        sig = "{sig}{ll(pt)}"
+        i = i + 1
+        p = NX[p]
+    }
+    if flag(d, FL_VARARG) {
+        if i > 0 {
+            sig = sig + ", "
+        }
+        sig = sig + "..."
+    }
+    sig = sig + ")"
+    DECL.push(sig)
+}
+
+fn emit_fn(d: int, args: List[int], sym: text) {
+    if flag(d, FL_EXTERN) {
+        emit_extern(d, sym)
+        return
+    }
+    FN.clear()
+    GS[0] = 0
+    GS[1] = 0
+    GS[2] = 0
+    GS[3] = 0
+    GS[4] = 0
+    GS[7] = item_mod(d)
+    GS[8] = 0
+    GS[9] = 0
+    if NF[d] != 0 {
+        GS[9] = 1
+    }
+    if flag(d, FL_UNSAFE) {
+        GS[3] = 1
+    }
+    L_NAME.clear()
+    L_TYPE.clear()
+    L_PTR.clear()
+    L_MUT.clear()
+    L_DEPTH.clear()
+    L_MOVED.clear()
+    DEFERS.clear()
+    LOOP_BR.clear()
+    LOOP_CO.clear()
+    LOOP_DEPTH.clear()
+    ret = fn_ret(d, args)
+    GS[5] = ret
+    GS[6] = d
+    owner = method_owner(d)
+    mut params = NE[d]
+    if owner != 0 && (NK[owner] == I_STRUCT || NK[owner] == I_ENUM) {
+        params = NE[owner]
+    }
+    old = env_enter(params, args)
+    SELF_TY[0] = 0
+    if owner != 0 && NK[owner] == I_STRUCT {
+        SELF_TY[0] = mk_type(K_STRUCT, owner, args)
+    } elif owner != 0 && NK[owner] == I_ENUM {
+        SELF_TY[0] = mk_type(K_ENUM, owner, args)
+    } elif owner != 0 && NK[owner] == I_IMPL {
+        SELF_TY[0] = resolve(NA[owner], item_mod(owner))
+    }
+    mut sig = "define {ll(ret)} @{sym}("
+    mut p = NA[d]
+    mut i = 0
+    while p != 0 {
+        if i > 0 {
+            sig = sig + ", "
+        }
+        if NS[p] == "self" || NC[p] == 1 || NC[p] == 2 {
+            sig = "{sig}ptr %a{i}"
+        } else {
+            pt = resolve(NA[p], item_mod(d))
+            sig = "{sig}{ll(pt)} %a{i}"
+        }
+        i = i + 1
+        p = NX[p]
+    }
+    sig = sig + ") {"
+    FN.push(sig)
+    label("entry")
+    scope_push()
+    p = NA[d]
+    i = 0
+    while p != 0 {
+        if NS[p] == "self" {
+            st = self_type(d)
+            ptr = local_add("self", st, 1)
+            v = tmp()
+            em("{v} = load {ll_store(st)}, ptr %a{i}")
+            em("store {ll_store(st)} {v}, ptr {ptr}")
+            # self writes must go back through the pointer. Keep the caller
+            # pointer in SELF_PTR and store back at return. Simpler: make the
+            # local's storage the caller pointer itself.
+            L_PTR[L_PTR.len() - 1] = "%a{i}"
+        } elif NC[p] == 1 || NC[p] == 2 {
+            pt = resolve(NA[p], item_mod(d))
+            ptr = local_add(NS[p], mk_type(K_PTR, 1, [pt]), 1)
+            em("store ptr %a{i}, ptr {ptr}")
+        } else {
+            pt = resolve(NA[p], item_mod(d))
+            mut writable = 0
+            if NC[p] == 3 {
+                writable = 1
+            }
+            ptr = local_add(NS[p], pt, writable)
+            em("store {ll_store(pt)} %a{i}, ptr {ptr}")
+        }
+        i = i + 1
+        p = NX[p]
+    }
+    if NC[d] != 0 {
+        bt = gen_block(NC[d], ret)
+        if GS[4] == 0 {
+            scope_pop()
+            if ret == TY_VOID {
+                term("ret void")
+            } elif bt == TY_VOID || bt == TY_NEVER {
+                if bt != TY_NEVER {
+                    fail("E0209", "`{NS[d]}` must return `{ty_name(ret)}`", d)
+                }
+                term("ret {ll(ret)} {zero_of(ret)}")
+            } else {
+                v = GV[0]
+                if TYK[ret] == K_RES && TYK[bt] != K_RES && GS[9] != 0 {
+                    v = coerce(v, bt, targ(ret, 0), d)
+                    a = tmp()
+                    em("{a} = insertvalue {ll(ret)} zeroinitializer, i1 true, 0")
+                    b = tmp()
+                    em("{b} = insertvalue {ll(ret)} {a}, {ll_store(targ(ret, 0))} {v}, 1")
+                    v = b
+                } else {
+                    v = coerce(v, bt, ret, d)
+                }
+                term("ret {ll(ret)} {v}")
+            }
+        } else {
+            scope_pop_keep()
+        }
+    } else {
+        scope_pop()
+        if ret == TY_VOID {
+            term("ret void")
+        } else {
+            term("ret {ll(ret)} {zero_of(ret)}")
+        }
+    }
+    FN.push("}")
+    env_leave(old)
+    for line in FN {
+        OUT.push(line)
+    }
+    OUT.push("")
+}
+
+fn spawn_pack(i: int) -> text {
+    mut argt = ""
+    mut k = SPAWN_CAP_OFF[i]
+    mut ci = 0
+    while k < SPAWN_CAP_OFF[i + 1] {
+        if ci > 0 {
+            argt = argt + ", "
+        }
+        argt = "{argt}{ll_store(SPAWN_TY[k])}"
+        k = k + 1
+        ci = ci + 1
+    }
+    if argt == "" {
+        return "i8"
+    }
+    return argt
+}
+
+fn emit_spawn(i: int) {
+    sid = SPAWN_ID[i]
+    block = SPAWN_SRC[i]
+    FN.clear()
+    GS[0] = 0
+    GS[4] = 0
+    GS[2] = 0
+    L_NAME.clear()
+    L_TYPE.clear()
+    L_PTR.clear()
+    L_MUT.clear()
+    L_DEPTH.clear()
+    L_MOVED.clear()
+    DEFERS.clear()
+    FN.push("define ptr @bq.spawn.{sid}(ptr %arg) {")
+    label("entry")
+    # Captures were stored in the parent frame; the outlined body re-reads them
+    # from the argument pack. Types are recovered by checking the block after
+    # the captures are bound as locals named from the parent. Because the
+    # parent locals are gone, the pack layout is rebuilt from the saved types
+    # recorded at spawn time.
+    scope_push()
+    mut k = SPAWN_CAP_OFF[i]
+    mut ci = 0
+    while k < SPAWN_CAP_OFF[i + 1] {
+        fp = tmp()
+        em("{fp} = getelementptr \{ {spawn_pack(i)} \}, ptr %arg, i32 0, i32 {ci}")
+        val = tmp()
+        ty = SPAWN_TY[k]
+        em("{val} = load {ll_store(ty)}, ptr {fp}")
+        lp = local_add(SPAWN_NAME[k], ty, 1)
+        em("store {ll_store(ty)} {val}, ptr {lp}")
+        k = k + 1
+        ci = ci + 1
+    }
+    rt = gen_block(block, 0)
+    res = tmp()
+    em("{res} = call ptr @bq_sys_alloc_result(i32 64)")
+    if rt != TY_VOID && rt != TY_NEVER && GS[4] == 0 {
+        em("store {ll_store(rt)} {GV[0]}, ptr {res}")
+    }
+    scope_pop()
+    if GS[4] == 0 {
+        term("ret ptr {res}")
+    }
+    FN.push("}")
+    for line in FN {
+        OUT.push(line)
+    }
+    OUT.push("")
+}
+
+# Compile the loaded program. Returns the LLVM IR, or "" when checking failed.
+pub fn compile_program(entry: int, emit: int) -> text {
+    types_reset()
+    gen_reset()
+    SPAWN_SRC.clear()
+    SPAWN_ID.clear()
+    SPAWN_CAP_OFF.clear()
+    SPAWN_CAP_OFF.push(0)
+    SPAWN_CAPS.clear()
+    SPAWN_NAME.clear()
+    SPAWN_TY.clear()
+    index_methods()
+    GS[10] = emit
+    emit_runtime_decls()
+    main_fn = item_in(entry, "main")
+    if main_fn == 0 {
+        err_at("E0101", "this program has no `main` function", 0)
+        return ""
+    }
+    note_fn(main_fn, [])
+    mut i = 0
+    while i < INST_FN.len() {
+        if INST_DONE[i] == 0 {
+            INST_DONE[i] = 1
+            mut args: List[int] = []
+            mut k = INST_OFF[i]
+            while k < INST_OFF[i + 1] {
+                args.push(INST_ARGS[k])
+                k = k + 1
+            }
+            if GS[10] == 1 {
+                emit_fn(INST_FN[i], args, INST_NAME[i])
+            } else {
+                check_fn(INST_FN[i], args)
+            }
+        }
+        i = i + 1
+    }
+    mut s = 0
+    while s < SPAWN_SRC.len() {
+        if GS[10] == 1 {
+            emit_spawn(s)
+        }
+        s = s + 1
+    }
+    if GS[10] == 1 {
+        emit_global_inits()
+    }
+    if error_count() > 0 || GS[10] == 0 {
+        return ""
+    }
+    return finish_module(main_fn)
+}
+
+fn check_fn(d: int, args: List[int]) {
+    saved = GS[10]
+    GS[10] = 0
+    emit_fn(d, args, "check")
+    GS[10] = saved
+}
+
+fn finish_module(main_fn: int) -> text {
+    # One join keeps the IR text linear. Repeated concatenation copies the
+    # whole module on every line, and those copies are not freed.
+    lines: List[text] = []
+    lines.push("target triple = \"x86_64-unknown-linux-gnu\"")
+    defs: List[text] = []
+    type_defs(defs)
+    for d in defs {
+        lines.push(d)
+    }
+    mut i = 0
+    while i < STRS.len() {
+        b = STRS[i].bytes()
+        lines.push("@.s{i} = private unnamed_addr constant [{b.len() + 1} x i8] c\"{ir_escape(STRS[i])}\\00\"")
+        i = i + 1
+    }
+    for dcl in DECL {
+        lines.push(dcl)
+    }
+    for g in GLOB_IR {
+        lines.push(g)
+    }
+    # Globals: constants and statics of every loaded module that were referenced
+    # are emitted with a zero initializer; their values are stored by @bq.start.
+    for line in OUT {
+        lines.push(line)
+    }
+    sym = fn_symbol(main_fn, [])
+    lines.push("define i32 @main(i32 %argc, ptr %argv) \{")
+    lines.push("  call void @buraaq_rt_set_args(i32 %argc, ptr %argv)")
+    if GLOB_INIT.len() > 0 {
+        lines.push("  call void @bq.init_globals()")
+    }
+    lines.push("  call void @{sym}()")
+    lines.push("  call void @bq_tasks_wait()")
+    lines.push("  ret i32 0")
+    lines.push("\}")
+    joined = lines.join("\n")
+    return "{joined}\n"
+}

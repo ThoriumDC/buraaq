@@ -4,8 +4,13 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $GuestSrc = Join-Path $Root "compiler-buraaq\src\main.bq"
 $Selftest = Join-Path $Root "compiler-buraaq\selftest\main.bq"
-$Rt = Join-Path $Root "stdlib\runtime\buraaq_rt.c"
-$Std = Join-Path $Root "stdlib\runtime\buraaq_std.c"
+$RtDir = Join-Path $Root "stdlib\runtime"
+$Rts = @(
+    "bq_core.c", "buraaq_rt.c", "buraaq_std.c", "buraaq_board.c", "buraaq_grid.c",
+    "buraaq_hold.c", "buraaq_stream.c", "buraaq_gfx.c", "buraaq_lumen.c",
+    "buraaq_ai.c", "buraaq_flowdesk.c", "buraaq_server.c"
+) | ForEach-Object { Join-Path $RtDir $_ }
+$env:BURAAQ_SYSROOT = Join-Path $Root "stdlib"
 $Want = "413489"
 
 function Find-Clang {
@@ -39,7 +44,7 @@ function Link-Guest($ir, $exe) {
     $lldLink = Join-Path $clangDir "lld-link.exe"
     if (-not (Test-Path $lldLink)) { $lldLink = "C:\Program Files\LLVM\bin\lld-link.exe" }
     if (Test-Path $lldLink) { $lld = @("-fuse-ld=lld") }
-    & $Clang -Wno-override-module -Wno-deprecated-declarations -O0 @lld -o $exe $ir $Rt $Std @libs
+    & $Clang -Wno-override-module -Wno-deprecated-declarations -O0 @lld -o $exe $ir @Rts @libs
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "clang link of $exe failed" }
 }
 
@@ -119,7 +124,7 @@ $Ir = Join-Path $Work "guest.ll"
 $Err = Join-Path $Work "guest.err"
 $Product = Join-Path $Work "product.exe"
 
-$code = Invoke-Native $Stage0 @("llvm", $GuestSrc) $Ir $Err
+$code = Invoke-Native $Stage0 @("build", $GuestSrc, "--emit-ir", "-o", $Ir) (Join-Path $Work "guest.out") $Err
 if ($code -ne 0) {
     throw "stage0 llvm of the guest failed: $(Get-Content -Raw $Err -ErrorAction SilentlyContinue)"
 }
@@ -130,7 +135,7 @@ Assert-Selftest $Product "product"
 $Ir2 = Join-Path $Work "guest2.ll"
 $Err2 = Join-Path $Work "guest2.err"
 $Stage1 = Join-Path $Work "stage1.exe"
-$code = Invoke-Native $Product @("llvm", $GuestSrc) $Ir2 $Err2
+$code = Invoke-Native $Product @("build", $GuestSrc, "--emit-ir", "-o", $Ir2) (Join-Path $Work "guest2.out") $Err2
 if ($code -ne 0) {
     throw "product llvm of the guest failed: $(Get-Content -Raw $Err2 -ErrorAction SilentlyContinue)"
 }

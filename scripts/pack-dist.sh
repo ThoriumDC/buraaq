@@ -6,7 +6,23 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
 GUEST_SRC="$ROOT/compiler-buraaq/src/main.bq"
-RT="$ROOT/stdlib/runtime/buraaq_rt.c"
+RTDIR="$ROOT/stdlib/runtime"
+RT="$RTDIR/buraaq_rt.c"
+RTS=(
+  "$RTDIR/bq_core.c"
+  "$RTDIR/buraaq_rt.c"
+  "$RTDIR/buraaq_std.c"
+  "$RTDIR/buraaq_board.c"
+  "$RTDIR/buraaq_grid.c"
+  "$RTDIR/buraaq_hold.c"
+  "$RTDIR/buraaq_stream.c"
+  "$RTDIR/buraaq_gfx.c"
+  "$RTDIR/buraaq_lumen.c"
+  "$RTDIR/buraaq_ai.c"
+  "$RTDIR/buraaq_flowdesk.c"
+  "$RTDIR/buraaq_server.c"
+)
+export BURAAQ_SYSROOT="$ROOT/stdlib"
 STD="$ROOT/stdlib/runtime/buraaq_std.c"
 OUT="$DIST/buraaq"
 mkdir -p "$DIST"
@@ -24,7 +40,7 @@ link_guest() {
   local ir="$1"
   local exe="$2"
   "$clang_bin" -Wno-override-module -Wno-deprecated-declarations -O2 -fuse-ld=lld \
-    -o "$exe" "$ir" "$RT" "$STD" -lpthread -lm
+    -o "$exe" "$ir" "${RTS[@]}" -lpthread -lm
   chmod +x "$exe"
 }
 
@@ -62,6 +78,10 @@ copy_sysroot() {
     rm -rf "$sys/src"
     cp -R "$ROOT/stdlib/src" "$sys/src"
   fi
+  if [ -d "$ROOT/stdlib/chips" ]; then
+    rm -rf "$sys/chips"
+    cp -R "$ROOT/stdlib/chips" "$sys/chips"
+  fi
   if [ -d "$ROOT/stdlib/runtime" ]; then
     rm -rf "$sys/runtime"
     cp -R "$ROOT/stdlib/runtime" "$sys/runtime"
@@ -73,7 +93,7 @@ copy_sysroot() {
 }
 
 ir="$work/guest.ll"
-"$stage0" llvm "$GUEST_SRC" > "$ir"
+"$stage0" build "$GUEST_SRC" --emit-ir -o "$ir"
 link_guest "$ir" "$OUT"
 copy_sysroot
 

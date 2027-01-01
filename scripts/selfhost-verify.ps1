@@ -2,8 +2,13 @@
 # Seed is a previous guest binary or clang-linked boot/stage0.ll.
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$Rt = Join-Path $Root "stdlib\runtime\buraaq_rt.c"
-$Std = Join-Path $Root "stdlib\runtime\buraaq_std.c"
+$RtDir = Join-Path $Root "stdlib\runtime"
+$Rts = @(
+    "bq_core.c", "buraaq_rt.c", "buraaq_std.c", "buraaq_board.c", "buraaq_grid.c",
+    "buraaq_hold.c", "buraaq_stream.c", "buraaq_gfx.c", "buraaq_lumen.c",
+    "buraaq_ai.c", "buraaq_flowdesk.c", "buraaq_server.c"
+) | ForEach-Object { Join-Path $RtDir $_ }
+$env:BURAAQ_SYSROOT = Join-Path $Root "stdlib"
 $Golden = Join-Path $Root "compiler-buraaq\golden\sample.bq"
 $Selftest = Join-Path $Root "compiler-buraaq\selftest\main.bq"
 
@@ -38,7 +43,7 @@ function Link-Guest($ir, $exe) {
     $lldLink = Join-Path $clangDir "lld-link.exe"
     if (-not (Test-Path $lldLink)) { $lldLink = "C:\Program Files\LLVM\bin\lld-link.exe" }
     if (Test-Path $lldLink) { $lld = @("-fuse-ld=lld") }
-    & $Clang -Wno-override-module -Wno-deprecated-declarations -O0 @lld -o $exe $ir $Rt $Std @libs
+    & $Clang -Wno-override-module -Wno-deprecated-declarations -O0 @lld -o $exe $ir @Rts @libs
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "clang link of $exe failed" }
 }
 
@@ -106,6 +111,12 @@ function Plant-Sysroot($exe) {
         $srcOut = Join-Path $sys "src"
         if (Test-Path $srcOut) { Remove-Item -Recurse -Force $srcOut }
         Copy-Item -Recurse -Force $srcIn $srcOut
+    }
+    $chipsIn = Join-Path $Root "stdlib\chips"
+    if (Test-Path $chipsIn) {
+        $chipsOut = Join-Path $sys "chips"
+        if (Test-Path $chipsOut) { Remove-Item -Recurse -Force $chipsOut }
+        Copy-Item -Recurse -Force $chipsIn $chipsOut
     }
 }
 

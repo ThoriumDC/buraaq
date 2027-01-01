@@ -1,0 +1,481 @@
+# Lexer. Every source file is appended to one shared token table, so a token
+# index identifies both the token and the file it came from.
+#
+# Interpolated strings are lexed in place: "a{x}b" becomes StrBegin("a"), the
+# tokens of `x`, then StrEnd("b"). The parser never re-lexes a substring, and
+# every token inside an interpolation keeps its real line and column.
+module lex
+
+use std.text.{text_from, len}
+
+pub const TK_EOF: int = 0
+pub const TK_ID: int = 1
+pub const TK_INT: int = 2
+pub const TK_FLOAT: int = 3
+pub const TK_STR: int = 4
+pub const TK_CHAR: int = 5
+pub const TK_OP: int = 6
+pub const TK_SBEG: int = 7
+pub const TK_SMID: int = 8
+pub const TK_SEND: int = 9
+pub const TK_FMT: int = 10
+pub const TK_BYTES: int = 11
+
+pub static TKK: List[int] = []
+pub static TKS: List[text] = []
+pub static TKL: List[int] = []
+pub static TKC: List[int] = []
+pub static TKF: List[int] = []
+# 1 when a newline separates this token from the one before it.
+pub static TKN: List[int] = []
+
+pub static F_PATH: List[text] = []
+pub static F_SRC: List[text] = []
+pub static F_MOD: List[text] = []
+pub static F_STD: List[int] = []
+pub static F_TOK: List[int] = []
+
+# Diagnostics: parallel lists of severity (1 error, 0 warning), code, message, token.
+pub static D_SEV: List[int] = []
+pub static D_CODE: List[text] = []
+pub static D_MSG: List[text] = []
+pub static D_TOK: List[int] = []
+pub static D_SEEN: Map[text, int] = {}
+
+# Lexer registers: line, line start offset, pending newline.
+static LX: List[int] = [0, 0, 0]
+
+pub fn diag(sev: int, code: text, msg: text, tok: int) {
+    key = "{tok}:{code}"
+    if D_SEEN.has(key) {
+        return
+    }
+    D_SEEN[key] = 1
+    D_SEV.push(sev)
+    D_CODE.push(code)
+    D_MSG.push(msg)
+    D_TOK.push(tok)
+}
+
+pub fn err_at(code: text, msg: text, tok: int) {
+    diag(1, code, msg, tok)
+}
+
+pub static STRICT: List[int] = [0]
+
+pub fn warn_at(code: text, msg: text, tok: int) {
+    if STRICT[0] == 1 {
+        diag(1, code, msg, tok)
+        return
+    }
+    diag(0, code, msg, tok)
+}
+
+pub fn error_count() -> int {
+    mut c = 0
+    for s in D_SEV {
+        if s == 1 {
+            c = c + 1
+        }
+    }
+    return c
+}
+
+pub fn is_id_start(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+pub fn is_dig(c: int) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn is_id_cont(c: int) -> bool {
+    return is_id_start(c) || is_dig(c)
+}
+
+fn hex_val(c: int) -> int {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    return -1
+}
+
+fn add_tok(kind: int, s: text, file: int, pos: int) {
+    TKK.push(kind)
+    TKS.push(s)
+    TKL.push(LX[0])
+    TKC.push(pos - LX[1] + 1)
+    TKF.push(file)
+    TKN.push(LX[2])
+    LX[2] = 0
+}
+
+fn at(b: List[byte], i: int, n: int) -> int {
+    if i < n {
+        return int(b[i])
+    }
+    return 0
+}
+
+# One escape starting at the backslash `i`; appends the byte and returns the
+# offset after it.
+fn lex_escape(b: List[byte], i: int, n: int, buf: List[byte], file: int) -> int {
+    c = at(b, i + 1, n)
+    mut v = c
+    if c == 110 {
+        v = 10
+    } elif c == 116 {
+        v = 9
+    } elif c == 114 {
+        v = 13
+    } elif c == 48 {
+        v = 0
+    } elif c == 120 {
+        hi = hex_val(at(b, i + 2, n))
+        lo = hex_val(at(b, i + 3, n))
+        if hi < 0 || lo < 0 {
+            add_tok(TK_OP, "\\x", file, i)
+            err_at("E0104", "`\\x` needs two hex digits", TKK.len() - 1)
+            return i + 2
+        }
+        buf.push(byte(hi * 16 + lo))
+        return i + 4
+    } elif c != 92 && c != 34 && c != 39 && c != 123 && c != 125 {
+        buf.push(byte(92))
+    }
+    buf.push(byte(v))
+    return i + 2
+}
+
+# End of the `{...}` opened just before `i`, counting braces and skipping nested
+# strings. Returns -1 when the interpolation does not close on this line.
+fn interp_end(b: List[byte], start: int, n: int) -> int {
+    mut depth = 1
+    mut i = start
+    while i < n {
+        c = int(b[i])
+        if c == 34 {
+            i = i + 1
+            while i < n && int(b[i]) != 34 {
+                if int(b[i]) == 92 {
+                    i = i + 1
+                }
+                i = i + 1
+            }
+        } elif c == 123 {
+            depth = depth + 1
+        } elif c == 125 {
+            depth = depth - 1
+            if depth == 0 {
+                return i
+            }
+        } elif c == 10 {
+            return -1
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn spec_start(b: List[byte], a: int, e: int) -> int {
+    mut depth = 0
+    mut i = a
+    while i < e {
+        c = int(b[i])
+        if c == 34 {
+            i = i + 1
+            while i < e && int(b[i]) != 34 {
+                i = i + 1
+            }
+        } elif c == 40 || c == 91 || c == 123 {
+            depth = depth + 1
+        } elif c == 41 || c == 93 || c == 125 {
+            depth = depth - 1
+        } elif c == 58 && depth == 0 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn lex_string(b: List[byte], start: int, n: int, file: int) -> int {
+    mut i = start + 1
+    mut buf: List[byte] = []
+    mut parts = 0
+    while i < n {
+        c = int(b[i])
+        if c == 34 {
+            s = text_from(buf, 0, buf.len())
+            if parts == 0 {
+                add_tok(TK_STR, s, file, start)
+            } else {
+                add_tok(TK_SEND, s, file, i)
+            }
+            return i + 1
+        }
+        if c == 10 {
+            break
+        }
+        if c == 92 {
+            i = lex_escape(b, i, n, buf, file)
+            continue
+        }
+        if c == 123 {
+            e = interp_end(b, i + 1, n)
+            # `"{}"` and a brace right before the closing quote are literal text.
+            if e > i + 1 && at(b, i + 1, n) != 34 {
+                s = text_from(buf, 0, buf.len())
+                buf.clear()
+                if parts == 0 {
+                    add_tok(TK_SBEG, s, file, start)
+                } else {
+                    add_tok(TK_SMID, s, file, i)
+                }
+                parts = parts + 1
+                sp = spec_start(b, i + 1, e)
+                if sp > 0 {
+                    lex_range(b, i + 1, sp, file)
+                    add_tok(TK_FMT, text_from(b, sp + 1, e), file, sp)
+                } else {
+                    lex_range(b, i + 1, e, file)
+                }
+                i = e + 1
+                continue
+            }
+        }
+        buf.push(b[i])
+        i = i + 1
+    }
+    add_tok(TK_STR, "", file, start)
+    err_at("E0103", "this string is never closed", TKK.len() - 1)
+    return i
+}
+
+fn lex_number(b: List[byte], start: int, n: int, file: int) -> int {
+    mut i = start
+    mut fl = false
+    x = at(b, i + 1, n)
+    if int(b[i]) == 48 && (x == 120 || x == 88 || x == 98 || x == 66 || x == 111) {
+        i = i + 2
+        while i < n && (hex_val(int(b[i])) >= 0 || int(b[i]) == 95) {
+            i = i + 1
+        }
+    } else {
+        while i < n && (is_dig(int(b[i])) || int(b[i]) == 95) {
+            i = i + 1
+        }
+        if at(b, i, n) == 46 && is_dig(at(b, i + 1, n)) {
+            fl = true
+            i = i + 1
+            while i < n && (is_dig(int(b[i])) || int(b[i]) == 95) {
+                i = i + 1
+            }
+        }
+        ec = at(b, i, n)
+        if ec == 101 || ec == 69 {
+            mut j = i + 1
+            if at(b, j, n) == 43 || at(b, j, n) == 45 {
+                j = j + 1
+            }
+            if is_dig(at(b, j, n)) {
+                fl = true
+                while j < n && is_dig(int(b[j])) {
+                    j = j + 1
+                }
+                i = j
+            }
+        }
+    }
+    mut buf: List[byte] = []
+    for k in start..i {
+        if int(b[k]) != 95 {
+            buf.push(b[k])
+        }
+    }
+    s = text_from(buf, 0, buf.len())
+    if fl {
+        add_tok(TK_FLOAT, s, file, start)
+    } else {
+        add_tok(TK_INT, s, file, start)
+    }
+    if is_id_start(at(b, i, n)) {
+        err_at("E0104", "a number cannot be followed directly by a letter", TKK.len() - 1)
+    }
+    return i
+}
+
+fn lex_char(b: List[byte], start: int, n: int, file: int) -> int {
+    mut i = start + 1
+    mut buf: List[byte] = []
+    while i < n && int(b[i]) != 39 && int(b[i]) != 10 {
+        if int(b[i]) == 92 {
+            i = lex_escape(b, i, n, buf, file)
+        } else {
+            buf.push(b[i])
+            i = i + 1
+        }
+    }
+    mut v = 0
+    k = buf.len()
+    if k == 1 {
+        v = int(buf[0])
+    } elif k > 1 {
+        # UTF-8 scalar.
+        c = int(buf[0])
+        if c >= 240 {
+            v = c - 240
+        } elif c >= 224 {
+            v = c - 224
+        } else {
+            v = c - 192
+        }
+        for j in 1..k {
+            v = v * 64 + (int(buf[j]) - 128)
+        }
+    }
+    add_tok(TK_CHAR, "{v}", file, start)
+    if k == 0 || at(b, i, n) != 39 {
+        err_at("E0103", "a character literal holds exactly one character", TKK.len() - 1)
+    }
+    return i + 1
+}
+
+fn op_len(c: int, d: int, e: int) -> int {
+    if c == 46 && d == 46 {
+        if e == 61 || e == 46 {
+            return 3
+        }
+        return 2
+    }
+    if ((c == 60 && d == 60) || (c == 62 && d == 62)) && e == 61 {
+        return 3
+    }
+    if d == 61 {
+        # == != <= >= += -= *= /= %= &= |= ^=
+        if c == 61 || c == 33 || c == 60 || c == 62 || c == 43 || c == 45 {
+            return 2
+        }
+        if c == 42 || c == 47 || c == 37 || c == 38 || c == 124 || c == 94 {
+            return 2
+        }
+    }
+    if c == 45 && d == 62 {
+        return 2
+    }
+    if c == 61 && d == 62 {
+        return 2
+    }
+    if c == d && (c == 38 || c == 124 || c == 63 || c == 60 || c == 62) {
+        return 2
+    }
+    return 1
+}
+
+fn lex_range(b: List[byte], start: int, n: int, file: int) {
+    mut i = start
+    while i < n {
+        c = int(b[i])
+        if c == 10 {
+            LX[0] = LX[0] + 1
+            LX[1] = i + 1
+            LX[2] = 1
+            i = i + 1
+        } elif c == 32 || c == 9 || c == 13 {
+            i = i + 1
+        } elif c == 35 && at(b, i + 1, n) == 91 {
+            # `#[attr]` is a token pair of its own.
+            add_tok(TK_OP, "#[", file, i)
+            i = i + 2
+        } elif c == 35 {
+            while i < n && int(b[i]) != 10 {
+                i = i + 1
+            }
+        } elif c == 34 && at(b, i + 1, n) == 34 && at(b, i + 2, n) == 34 {
+            i = i + 3
+            while i < n {
+                if int(b[i]) == 34 && at(b, i + 1, n) == 34 && at(b, i + 2, n) == 34 {
+                    break
+                }
+                if int(b[i]) == 10 {
+                    LX[0] = LX[0] + 1
+                    LX[1] = i + 1
+                    LX[2] = 1
+                }
+                i = i + 1
+            }
+            i = i + 3
+        } elif c == 98 && at(b, i + 1, n) == 34 {
+            first = TKK.len()
+            i = lex_string(b, i + 1, n, file)
+            TKK[first] = TK_BYTES
+        } elif is_id_start(c) {
+            mut j = i + 1
+            while j < n && is_id_cont(int(b[j])) {
+                j = j + 1
+            }
+            add_tok(TK_ID, text_from(b, i, j), file, i)
+            i = j
+        } elif is_dig(c) {
+            i = lex_number(b, i, n, file)
+        } elif c == 34 {
+            i = lex_string(b, i, n, file)
+        } elif c == 39 {
+            i = lex_char(b, i, n, file)
+        } else {
+            k = op_len(c, at(b, i + 1, n), at(b, i + 2, n))
+            add_tok(TK_OP, text_from(b, i, i + k), file, i)
+            if c > 126 || c == 36 || c == 96 || c == 92 {
+                err_at("E0104", "this character has no meaning here", TKK.len() - 1)
+            }
+            i = i + k
+        }
+    }
+}
+
+# Lex `src` as file number F_PATH.len(). Returns that number.
+pub fn lex_source(path: text, src: text, modname: text, is_std: int) -> int {
+    file = F_PATH.len()
+    F_PATH.push(path)
+    F_SRC.push(src)
+    F_MOD.push(modname)
+    F_STD.push(is_std)
+    F_TOK.push(TKK.len())
+    LX[0] = 1
+    LX[1] = 0
+    LX[2] = 1
+    b = src.bytes()
+    mut start = 0
+    if b.len() >= 3 && int(b[0]) == 239 && int(b[1]) == 187 && int(b[2]) == 191 {
+        start = 3
+    }
+    lex_range(b, start, b.len(), file)
+    LX[2] = 1
+    add_tok(TK_EOF, "", file, b.len())
+    return file
+}
+
+pub fn lex_reset() {
+    TKK.clear()
+    TKS.clear()
+    TKL.clear()
+    TKC.clear()
+    TKF.clear()
+    TKN.clear()
+    F_PATH.clear()
+    F_SRC.clear()
+    F_MOD.clear()
+    F_STD.clear()
+    F_TOK.clear()
+    D_SEV.clear()
+    D_CODE.clear()
+    D_MSG.clear()
+    D_TOK.clear()
+    D_SEEN.clear()
+}

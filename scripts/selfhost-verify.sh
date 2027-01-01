@@ -2,8 +2,22 @@
 # Prove the product CLI.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RT="$ROOT/stdlib/runtime/buraaq_rt.c"
-STD="$ROOT/stdlib/runtime/buraaq_std.c"
+RTDIR="$ROOT/stdlib/runtime"
+RTS=(
+  "$RTDIR/bq_core.c"
+  "$RTDIR/buraaq_rt.c"
+  "$RTDIR/buraaq_std.c"
+  "$RTDIR/buraaq_board.c"
+  "$RTDIR/buraaq_grid.c"
+  "$RTDIR/buraaq_hold.c"
+  "$RTDIR/buraaq_stream.c"
+  "$RTDIR/buraaq_gfx.c"
+  "$RTDIR/buraaq_lumen.c"
+  "$RTDIR/buraaq_ai.c"
+  "$RTDIR/buraaq_flowdesk.c"
+  "$RTDIR/buraaq_server.c"
+)
+export BURAAQ_SYSROOT="$ROOT/stdlib"
 GOLDEN="$ROOT/compiler-buraaq/golden/sample.bq"
 SELFTEST="$ROOT/compiler-buraaq/selftest/main.bq"
 
@@ -41,7 +55,7 @@ link_guest() {
     extra+=(-fuse-ld=lld)
   fi
   "$clang_bin" -Wno-override-module -Wno-deprecated-declarations -O0 \
-    "${extra[@]}" -DBURAAQ_OPENSSL -o "$exe" "$ir" "$RT" "$STD" -lpthread -lm -lssl -lcrypto
+    "${extra[@]}" -DBURAAQ_OPENSSL -o "$exe" "$ir" "${RTS[@]}" -lpthread -lm -lssl -lcrypto
   chmod +x "$exe"
 }
 
@@ -95,6 +109,9 @@ plant_sysroot() {
   cp -R "$ROOT/stdlib/runtime" "$here/sysroot/runtime"
   if [ -d "$ROOT/stdlib/src" ]; then
     cp -R "$ROOT/stdlib/src" "$here/sysroot/src"
+  fi
+  if [ -d "$ROOT/stdlib/chips" ]; then
+    cp -R "$ROOT/stdlib/chips" "$here/sysroot/chips"
   fi
 }
 

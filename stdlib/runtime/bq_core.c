@@ -1,0 +1,647 @@
+/* Portable Buraaq runtime core: text, lists, maps, panic, tasks, mutexes,
+ * channels. Host builds use malloc and pthreads. Chip builds define BQ_MCU
+ * and supply bq_sys_write, bq_sys_alloc and bq_sys_halt. */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef BQ_MCU
+void bq_sys_write(const char *s, uint32_t n);
+void *bq_sys_alloc(uint32_t n);
+void bq_sys_halt(int32_t code);
+#else
+#include <pthread.h>
+#endif
+
+typedef struct {
+    void *data;
+    int32_t len;
+    int32_t cap;
+    int32_t elem;
+} BqList;
+
+static void *bq_alloc(uint32_t n) {
+#ifdef BQ_MCU
+    void *p = bq_sys_alloc(n);
+#else
+    void *p = calloc(1, n ? n : 1);
+#endif
+    if (!p) {
+        const char *msg = "out of memory\n";
+#ifdef BQ_MCU
+        bq_sys_write(msg, 14);
+        bq_sys_halt(101);
+#else
+        fputs(msg, stderr);
+        exit(101);
+#endif
+    }
+    return p;
+}
+
+static uint32_t bq_len(const char *s) {
+    uint32_t n = 0;
+    if (!s) return 0;
+    while (s[n]) n++;
+    return n;
+}
+
+void *bq_sys_alloc_result(int32_t n) { return bq_alloc((uint32_t)n); }
+/* Host name used by older generated IR. */
+
+void bq_panic(const char *msg, const char *file, int32_t line) {
+    char buf[512];
+    int n = snprintf(buf, sizeof buf, "panic: %s\n  at %s:%d\n", msg ? msg : "", file ? file : "", (int)line);
+    if (n < 0) n = 0;
+#ifdef BQ_MCU
+    bq_sys_write(buf, (uint32_t)n);
+    bq_sys_halt(101);
+#else
+    fputs(buf, stderr);
+    exit(101);
+#endif
+}
+
+void bq_write(const char *s, int32_t err) {
+    if (!s) s = "";
+#ifdef BQ_MCU
+    (void)err;
+    bq_sys_write(s, bq_len(s));
+#else
+    fputs(s, err ? stderr : stdout);
+#endif
+}
+
+char *bq_list_join(void *list, const char *sep) {
+    BqList *l = (BqList *)list;
+    if (!sep) sep = "";
+    if (!l || l->len <= 0 || !l->data) {
+        char *empty = (char *)bq_alloc(1);
+        empty[0] = 0;
+        return empty;
+    }
+    uint32_t sl = bq_len(sep);
+    uint64_t total = 0;
+    char **items = (char **)l->data;
+    for (int32_t i = 0; i < l->len; i++) {
+        total += bq_len(items[i]);
+        if (i + 1 < l->len) total += sl;
+    }
+    if (total > 0x7ffffffeull) bq_panic("joined text is too large", "bq_core", 0);
+    char *out = (char *)bq_alloc((uint32_t)total + 1);
+    uint32_t off = 0;
+    for (int32_t i = 0; i < l->len; i++) {
+        if (i > 0 && sl > 0) {
+            memcpy(out + off, sep, sl);
+            off += sl;
+        }
+        uint32_t n = bq_len(items[i]);
+        if (n > 0) memcpy(out + off, items[i], n);
+        off += n;
+    }
+    out[off] = 0;
+    return out;
+}
+
+char *bq_concat(const char *a, const char *b) {
+    uint32_t la = bq_len(a), lb = bq_len(b);
+    char *out = (char *)bq_alloc(la + lb + 1);
+    if (a) memcpy(out, a, la);
+    if (b) memcpy(out + la, b, lb);
+    out[la + lb] = 0;
+    return out;
+}
+
+int32_t bq_text_len(const char *s) { return (int32_t)bq_len(s); }
+
+int32_t bq_text_eq(const char *a, const char *b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    return strcmp(a, b) == 0;
+}
+
+int32_t bq_text_cmp(const char *a, const char *b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    return strcmp(a, b);
+}
+
+int32_t bq_text_byte(const char *s, int32_t i) {
+    uint32_t n = bq_len(s);
+    if (!s || i < 0 || (uint32_t)i >= n) return -1;
+    return (unsigned char)s[i];
+}
+
+char *bq_text_slice(const char *s, int32_t start, int32_t end) {
+    int32_t n = (int32_t)bq_len(s);
+    if (start < 0) start = 0;
+    if (end > n) end = n;
+    if (end < start) end = start;
+    int32_t len = end - start;
+    char *out = (char *)bq_alloc((uint32_t)len + 1);
+    if (s) memcpy(out, s + start, (size_t)len);
+    out[len] = 0;
+    return out;
+}
+
+char *bq_from_i64(int64_t v) {
+    char buf[32];
+    snprintf(buf, sizeof buf, "%lld", (long long)v);
+    return bq_concat(buf, "");
+}
+
+char *bq_from_u64(uint64_t v) {
+    char buf[32];
+    snprintf(buf, sizeof buf, "%llu", (unsigned long long)v);
+    return bq_concat(buf, "");
+}
+
+char *bq_from_f64(double v) {
+    char buf[64];
+    snprintf(buf, sizeof buf, "%g", v);
+    return bq_concat(buf, "");
+}
+
+char *bq_from_bool(int32_t v) { return bq_concat(v ? "true" : "false", ""); }
+
+char *bq_char_text(int32_t cp) {
+    char buf[5];
+    int n = 0;
+    if (cp < 0) cp = 0;
+    if (cp < 0x80) {
+        buf[n++] = (char)cp;
+    } else if (cp < 0x800) {
+        buf[n++] = (char)(0xC0 | (cp >> 6));
+        buf[n++] = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        buf[n++] = (char)(0xE0 | (cp >> 12));
+        buf[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[n++] = (char)(0x80 | (cp & 0x3F));
+    } else {
+        buf[n++] = (char)(0xF0 | (cp >> 18));
+        buf[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        buf[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[n++] = (char)(0x80 | (cp & 0x3F));
+    }
+    buf[n] = 0;
+    return bq_concat(buf, "");
+}
+
+/* List[byte] is a pointer to BqList. */
+char *bq_text_from(void *list, int32_t lo, int32_t hi) {
+    BqList *l = (BqList *)list;
+    if (!l) return bq_concat("", "");
+    if (lo < 0) lo = 0;
+    if (hi > l->len) hi = l->len;
+    if (hi < lo) hi = lo;
+    int32_t n = hi - lo;
+    char *out = (char *)bq_alloc((uint32_t)n + 1);
+    const uint8_t *src = (const uint8_t *)l->data;
+    for (int32_t i = 0; i < n; i++) out[i] = (char)src[lo + i];
+    out[n] = 0;
+    return out;
+}
+
+void *bq_list_new(int32_t elem) {
+    BqList *l = (BqList *)bq_alloc(sizeof(BqList));
+    l->elem = elem > 0 ? elem : 1;
+    return l;
+}
+
+void bq_list_push(void *list, const void *elem) {
+    BqList *l = (BqList *)list;
+    if (l->len == l->cap) {
+        int32_t cap = l->cap ? l->cap * 2 : 4;
+        void *data = bq_alloc((uint32_t)cap * (uint32_t)l->elem);
+        if (l->data) memcpy(data, l->data, (size_t)l->len * (size_t)l->elem);
+        l->data = data;
+        l->cap = cap;
+    }
+    memcpy((char *)l->data + (size_t)l->len * (size_t)l->elem, elem, (size_t)l->elem);
+    l->len++;
+}
+
+void *bq_list_at(void *list, int32_t i, const char *file, int32_t line) {
+    BqList *l = (BqList *)list;
+    if (!l || i < 0 || i >= l->len) bq_panic("index out of range", file, line);
+    return (char *)l->data + (size_t)i * (size_t)l->elem;
+}
+
+int32_t bq_list_len(void *list) {
+    BqList *l = (BqList *)list;
+    return l ? l->len : 0;
+}
+
+void bq_list_clear(void *list) {
+    BqList *l = (BqList *)list;
+    if (l) l->len = 0;
+}
+
+void bq_list_trunc(void *list, int32_t n) {
+    BqList *l = (BqList *)list;
+    if (!l) return;
+    if (n < 0) n = 0;
+    if (n < l->len) l->len = n;
+}
+
+void bq_list_set(void *list, int32_t i, const void *elem, const char *file, int32_t line) {
+    void *slot = bq_list_at(list, i, file, line);
+    BqList *l = (BqList *)list;
+    memcpy(slot, elem, (size_t)l->elem);
+}
+
+/* Maps: open addressing. key_kind 0 = text, 1 = integer. */
+typedef struct {
+    int32_t key_kind;
+    int32_t val_size;
+    int32_t len;
+    int32_t cap;
+    uint8_t *state; /* 0 empty, 1 used */
+    void *keys;
+    void *vals;
+} BqMap;
+
+void *bq_map_new(int32_t key_kind, int32_t val_size) {
+    BqMap *m = (BqMap *)bq_alloc(sizeof(BqMap));
+    m->key_kind = key_kind;
+    m->val_size = val_size > 0 ? val_size : 1;
+    return m;
+}
+
+static uint32_t hash_text(const char *s) {
+    uint32_t h = 2166136261u;
+    if (!s) return h;
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t hash_int(int64_t k) {
+    uint64_t x = (uint64_t)k;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (uint32_t)x;
+}
+
+static void map_grow(BqMap *m) {
+    int32_t cap = m->cap ? m->cap * 2 : 8;
+    int32_t ksz = m->key_kind == 0 ? (int32_t)sizeof(char *) : 8;
+    uint8_t *state = (uint8_t *)bq_alloc((uint32_t)cap);
+    void *keys = bq_alloc((uint32_t)cap * (uint32_t)ksz);
+    void *vals = bq_alloc((uint32_t)cap * (uint32_t)m->val_size);
+    uint8_t *os = m->state;
+    void *ok = m->keys;
+    void *ov = m->vals;
+    int32_t oc = m->cap;
+    m->state = state;
+    m->keys = keys;
+    m->vals = vals;
+    m->cap = cap;
+    m->len = 0;
+    for (int32_t i = 0; i < oc; i++) {
+        if (!os[i]) continue;
+        if (m->key_kind == 0) {
+            const char *key = ((char **)ok)[i];
+            /* reinsert below via set helpers would recurse; inline */
+            uint32_t h = hash_text(key) & (uint32_t)(cap - 1);
+            while (state[h]) h = (h + 1) & (uint32_t)(cap - 1);
+            state[h] = 1;
+            ((char **)keys)[h] = (char *)key;
+            memcpy((char *)vals + (size_t)h * (size_t)m->val_size, (char *)ov + (size_t)i * (size_t)m->val_size, (size_t)m->val_size);
+        } else {
+            int64_t key = ((int64_t *)ok)[i];
+            uint32_t h = hash_int(key) & (uint32_t)(cap - 1);
+            while (state[h]) h = (h + 1) & (uint32_t)(cap - 1);
+            state[h] = 1;
+            ((int64_t *)keys)[h] = key;
+            memcpy((char *)vals + (size_t)h * (size_t)m->val_size, (char *)ov + (size_t)i * (size_t)m->val_size, (size_t)m->val_size);
+        }
+        m->len++;
+    }
+}
+
+static int32_t map_slot_text(BqMap *m, const char *key, int create) {
+    if (!key) key = "";
+    if (m->cap == 0 || m->len * 2 >= m->cap) {
+        if (!create && m->cap == 0) return -1;
+        map_grow(m);
+    }
+    uint32_t mask = (uint32_t)m->cap - 1;
+    uint32_t h = hash_text(key) & mask;
+    for (;;) {
+        if (!m->state[h]) {
+            if (!create) return -1;
+            m->state[h] = 1;
+            ((char **)m->keys)[h] = bq_concat(key, "");
+            m->len++;
+            return (int32_t)h;
+        }
+        if (strcmp(((char **)m->keys)[h], key) == 0) return (int32_t)h;
+        h = (h + 1) & mask;
+    }
+}
+
+static int32_t map_slot_int(BqMap *m, int64_t key, int create) {
+    if (m->cap == 0 || m->len * 2 >= m->cap) {
+        if (!create && m->cap == 0) return -1;
+        map_grow(m);
+    }
+    uint32_t mask = (uint32_t)m->cap - 1;
+    uint32_t h = hash_int(key) & mask;
+    for (;;) {
+        if (!m->state[h]) {
+            if (!create) return -1;
+            m->state[h] = 1;
+            ((int64_t *)m->keys)[h] = key;
+            m->len++;
+            return (int32_t)h;
+        }
+        if (((int64_t *)m->keys)[h] == key) return (int32_t)h;
+        h = (h + 1) & mask;
+    }
+}
+
+void bq_map_set_text(void *map, const char *key, const void *val) {
+    BqMap *m = (BqMap *)map;
+    int32_t s = map_slot_text(m, key, 1);
+    memcpy((char *)m->vals + (size_t)s * (size_t)m->val_size, val, (size_t)m->val_size);
+}
+
+void bq_map_set_int(void *map, int64_t key, const void *val) {
+    BqMap *m = (BqMap *)map;
+    int32_t s = map_slot_int(m, key, 1);
+    memcpy((char *)m->vals + (size_t)s * (size_t)m->val_size, val, (size_t)m->val_size);
+}
+
+int32_t bq_map_get_text(void *map, const char *key, void *out) {
+    BqMap *m = (BqMap *)map;
+    int32_t s = map_slot_text(m, key, 0);
+    if (s < 0) {
+        memset(out, 0, (size_t)m->val_size);
+        return 0;
+    }
+    memcpy(out, (char *)m->vals + (size_t)s * (size_t)m->val_size, (size_t)m->val_size);
+    return 1;
+}
+
+int32_t bq_map_get_int(void *map, int64_t key, void *out) {
+    BqMap *m = (BqMap *)map;
+    int32_t s = map_slot_int(m, key, 0);
+    if (s < 0) {
+        memset(out, 0, (size_t)m->val_size);
+        return 0;
+    }
+    memcpy(out, (char *)m->vals + (size_t)s * (size_t)m->val_size, (size_t)m->val_size);
+    return 1;
+}
+
+int32_t bq_map_has_text(void *map, const char *key) {
+    return map_slot_text((BqMap *)map, key, 0) >= 0;
+}
+
+int32_t bq_map_has_int(void *map, int64_t key) {
+    return map_slot_int((BqMap *)map, key, 0) >= 0;
+}
+
+int32_t bq_map_len(void *map) {
+    BqMap *m = (BqMap *)map;
+    return m ? m->len : 0;
+}
+
+void bq_map_clear(void *map) {
+    BqMap *m = (BqMap *)map;
+    if (!m) return;
+    m->len = 0;
+    m->cap = 0;
+    m->state = NULL;
+    m->keys = NULL;
+    m->vals = NULL;
+}
+
+/* Snapshot of keys, in table order. Caller owns the returned list. */
+void *bq_map_keys(void *map) {
+    BqMap *m = (BqMap *)map;
+    int32_t ksz = m->key_kind == 0 ? (int32_t)sizeof(char *) : 8;
+    void *list = bq_list_new(ksz);
+    for (int32_t i = 0; i < m->cap; i++) {
+        if (!m->state[i]) continue;
+        if (m->key_kind == 0) bq_list_push(list, &((char **)m->keys)[i]);
+        else bq_list_push(list, &((int64_t *)m->keys)[i]);
+    }
+    return list;
+}
+
+/* ---- tasks, mutexes, channels ------------------------------------------ */
+
+typedef struct {
+    void *(*fn)(void *);
+    void *arg;
+    void *result;
+    int32_t done;
+#ifndef BQ_MCU
+    pthread_t th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+#endif
+} BqTask;
+
+#ifndef BQ_MCU
+static pthread_mutex_t g_tasks_mu = PTHREAD_MUTEX_INITIALIZER;
+static BqTask **g_tasks = NULL;
+static int32_t g_ntasks = 0;
+static int32_t g_task_cap = 0;
+
+static void *task_tramp(void *p) {
+    BqTask *t = (BqTask *)p;
+    t->result = t->fn(t->arg);
+    pthread_mutex_lock(&t->mu);
+    t->done = 1;
+    pthread_cond_broadcast(&t->cv);
+    pthread_mutex_unlock(&t->mu);
+    return NULL;
+}
+#endif
+
+void *bq_spawn(void *fn, void *arg) {
+    BqTask *t = (BqTask *)bq_alloc(sizeof(BqTask));
+    t->fn = (void *(*)(void *))fn;
+    t->arg = arg;
+#ifdef BQ_MCU
+    t->result = t->fn(t->arg);
+    t->done = 1;
+#else
+    pthread_mutex_init(&t->mu, NULL);
+    pthread_cond_init(&t->cv, NULL);
+    pthread_create(&t->th, NULL, task_tramp, t);
+    pthread_mutex_lock(&g_tasks_mu);
+    if (g_ntasks == g_task_cap) {
+        g_task_cap = g_task_cap ? g_task_cap * 2 : 4;
+        g_tasks = (BqTask **)realloc(g_tasks, (size_t)g_task_cap * sizeof(BqTask *));
+    }
+    g_tasks[g_ntasks++] = t;
+    pthread_mutex_unlock(&g_tasks_mu);
+#endif
+    return t;
+}
+
+void *bq_join(void *task) {
+    BqTask *t = (BqTask *)task;
+    if (!t) return NULL;
+#ifndef BQ_MCU
+    pthread_mutex_lock(&t->mu);
+    while (!t->done) pthread_cond_wait(&t->cv, &t->mu);
+    pthread_mutex_unlock(&t->mu);
+    pthread_join(t->th, NULL);
+    t->th = 0;
+#endif
+    return t->result;
+}
+
+void bq_tasks_wait(void) {
+#ifndef BQ_MCU
+    for (;;) {
+        pthread_mutex_lock(&g_tasks_mu);
+        if (g_ntasks == 0) {
+            pthread_mutex_unlock(&g_tasks_mu);
+            return;
+        }
+        BqTask *t = g_tasks[--g_ntasks];
+        pthread_mutex_unlock(&g_tasks_mu);
+        if (t->th) bq_join(t);
+    }
+#endif
+}
+
+typedef struct {
+#ifndef BQ_MCU
+    pthread_mutex_t mu;
+#endif
+    void *val;
+    int32_t size;
+} BqMutex;
+
+void *bq_mutex_new(const void *val, int32_t size) {
+    BqMutex *m = (BqMutex *)bq_alloc(sizeof(BqMutex));
+    m->size = size;
+    m->val = bq_alloc((uint32_t)size);
+    if (val) memcpy(m->val, val, (size_t)size);
+#ifndef BQ_MCU
+    pthread_mutex_init(&m->mu, NULL);
+#endif
+    return m;
+}
+
+void *bq_mutex_lock(void *mutex) {
+    BqMutex *m = (BqMutex *)mutex;
+#ifndef BQ_MCU
+    pthread_mutex_lock(&m->mu);
+#endif
+    return m;
+}
+
+void *bq_mutex_value(void *mutex) {
+    BqMutex *m = (BqMutex *)mutex;
+    if (!m) return NULL;
+    return m->val;
+}
+
+void bq_mutex_unlock(void *mutex) {
+    BqMutex *m = (BqMutex *)mutex;
+#ifndef BQ_MCU
+    pthread_mutex_unlock(&m->mu);
+#endif
+}
+
+typedef struct {
+    int32_t cap;
+    int32_t len;
+    int32_t head;
+    int32_t elem;
+    uint8_t *data;
+    int32_t closed;
+#ifndef BQ_MCU
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+#endif
+} BqChan;
+
+/* BqChan fields above are shared; the lock fields are host-only. */
+
+void *bq_chan_new(int32_t cap, int32_t elem) {
+    BqChan *c = (BqChan *)bq_alloc(sizeof(BqChan));
+    c->cap = cap > 0 ? cap : 1;
+    c->elem = elem > 0 ? elem : 1;
+    c->data = (uint8_t *)bq_alloc((uint32_t)c->cap * (uint32_t)c->elem);
+#ifndef BQ_MCU
+    pthread_mutex_init(&c->mu, NULL);
+    pthread_cond_init(&c->cv, NULL);
+#endif
+    return c;
+}
+
+int32_t bq_chan_send(void *chan, const void *val) {
+    BqChan *c = (BqChan *)chan;
+#ifndef BQ_MCU
+    pthread_mutex_lock(&c->mu);
+    while (c->len == c->cap && !c->closed) pthread_cond_wait(&c->cv, &c->mu);
+#endif
+    if (c->closed) {
+#ifndef BQ_MCU
+        pthread_mutex_unlock(&c->mu);
+#endif
+        return 0;
+    }
+    int32_t tail = (c->head + c->len) % c->cap;
+    memcpy(c->data + (size_t)tail * (size_t)c->elem, val, (size_t)c->elem);
+    c->len++;
+#ifndef BQ_MCU
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return 1;
+}
+
+/* Returns 1 and writes the value, or 0 when the channel is closed and empty. */
+int32_t bq_chan_recv(void *chan, void *out) {
+    BqChan *c = (BqChan *)chan;
+#ifndef BQ_MCU
+    pthread_mutex_lock(&c->mu);
+    while (c->len == 0 && !c->closed) pthread_cond_wait(&c->cv, &c->mu);
+#endif
+    if (c->len == 0) {
+#ifndef BQ_MCU
+        pthread_mutex_unlock(&c->mu);
+#endif
+        return 0;
+    }
+    memcpy(out, c->data + (size_t)c->head * (size_t)c->elem, (size_t)c->elem);
+    c->head = (c->head + 1) % c->cap;
+    c->len--;
+#ifndef BQ_MCU
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return 1;
+}
+
+#ifndef BQ_MCU
+char *bq_read_stdin_line(void) {
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n = getline(&line, &cap, stdin);
+    if (n < 0) {
+        free(line);
+        return bq_concat(":quit", "");
+    }
+    if (n > 0 && line[n - 1] == '\n') line[--n] = 0;
+    if (n > 0 && line[n - 1] == '\r') line[--n] = 0;
+    char *out = bq_concat(line, "");
+    free(line);
+    return out;
+}
+#endif

@@ -1,0 +1,361 @@
+# Command driver: compile a program, link it with clang, run it.
+module drive
+
+use load
+use lex
+use gen
+use std.fs.{read, write, exists, mkdir, chdir}
+use std.os.{arg, args, exit, getenv}
+use std.io.{eprintln, println}
+use std.process.{argv_new, argv_push, argv_run, argv_free}
+use std.text.{slice, len}
+
+fn clang_bin() -> text {
+    c = getenv("BURAAQ_CLANG")
+    if len(c) > 0 {
+        return c
+    }
+    return "clang"
+}
+
+fn work_ll(src: text) -> text {
+    return src + ".ll"
+}
+
+fn default_out(src: text) -> text {
+    n = len(src)
+    if n > 3 && slice(src, n - 3, n) == ".bq" {
+        return slice(src, 0, n - 3)
+    }
+    return src + ".out"
+}
+
+fn show_diags() {
+    mut i = 0
+    while i < D_SEV.len() {
+        sev = "warning"
+        if D_SEV[i] == 1 {
+            sev = "error"
+        }
+        tok = D_TOK[i]
+        eprintln("{sev}[{D_CODE[i]}]: {D_MSG[i]}")
+        if tok > 0 {
+            eprintln("  {F_PATH[TKF[tok]]}:{TKL[tok]}:{TKC[tok]}")
+        }
+        i = i + 1
+    }
+}
+
+fn push_rt(h: int, name: text) {
+    root = sysroot()
+    path = "{root}/runtime/{name}"
+    if exists(path) {
+        argv_push(h, path)
+    }
+}
+
+fn chip_known(name: text) -> bool {
+    return name == "rp2040" || name == "rp2350" || name == "stm32f030" || name == "stm32f103" || name == "stm32f401" || name == "stm32f411" || name == "stm32f407" || name == "stm32g071" || name == "stm32l476" || name == "stm32h743" || name == "nrf51822" || name == "nrf52832" || name == "nrf52840" || name == "samd21g18" || name == "samd51j19" || name == "esp32c3" || name == "esp32c6" || name == "gd32vf103" || name == "ch32v003" || name == "fe310" || name == "atmega328p" || name == "atmega2560" || name == "atmega32u4"
+}
+
+fn link_host(ll: text, out: text, release: int) -> int {
+    h = argv_new()
+    argv_push(h, clang_bin())
+    argv_push(h, "-Wno-override-module")
+    argv_push(h, "-Wno-deprecated-declarations")
+    if release == 1 {
+        argv_push(h, "-O2")
+    } else {
+        argv_push(h, "-O0")
+    }
+    argv_push(h, "-o")
+    argv_push(h, out)
+    argv_push(h, ll)
+    push_rt(h, "bq_core.c")
+    push_rt(h, "buraaq_rt.c")
+    push_rt(h, "buraaq_std.c")
+    push_rt(h, "buraaq_board.c")
+    push_rt(h, "buraaq_grid.c")
+    push_rt(h, "buraaq_hold.c")
+    push_rt(h, "buraaq_stream.c")
+    push_rt(h, "buraaq_gfx.c")
+    push_rt(h, "buraaq_lumen.c")
+    push_rt(h, "buraaq_ai.c")
+    push_rt(h, "buraaq_flowdesk.c")
+    push_rt(h, "buraaq_server.c")
+    chip = flag_value("--chip")
+    if len(chip) > 0 {
+        if !chip_known(chip) {
+            eprintln("unknown chip {chip}")
+            argv_free(h)
+            return 1
+        }
+        root = sysroot()
+        hal = "{root}/chips/hal/host.c"
+        if !exists(hal) {
+            eprintln("missing chip emulator {hal}")
+            argv_free(h)
+            return 1
+        }
+        argv_push(h, "-I")
+        argv_push(h, "{root}/chips/hal")
+        argv_push(h, "-DBQH_NAME_STR=\"{chip}\"")
+        argv_push(h, hal)
+        eprintln("chip {chip}: host emulator, not a board image")
+    }
+    argv_push(h, "-lm")
+    argv_push(h, "-lpthread")
+    code = argv_run(h)
+    argv_free(h)
+    return code
+}
+
+# Compile `src` to LLVM IR. Returns the IR path, or "" on failure.
+pub fn compile_file(src: text, emit_ir: int, strict: int) -> text {
+    if strict == 1 {
+        STRICT[0] = 1
+    }
+    if !exists(src) {
+        eprintln("cannot read {src}")
+        return ""
+    }
+    load_reset()
+    entry = load_program(src, read(src))
+    ir = compile_program(entry, 1)
+    show_diags()
+    if error_count() > 0 {
+        return ""
+    }
+    ll = work_ll(src)
+    if emit_ir == 1 {
+        dest = flag_value("-o")
+        if len(dest) > 0 {
+            ll = dest
+        } else {
+            ll = src + ".ll"
+        }
+    }
+    write(ll, ir)
+    return ll
+}
+
+pub fn cmd_check(src: text, strict: int) -> int {
+    if strict == 1 {
+        STRICT[0] = 1
+    }
+    if !exists(src) {
+        eprintln("cannot read {src}")
+        return 1
+    }
+    load_reset()
+    entry = load_program(src, read(src))
+    compile_program(entry, 0)
+    show_diags()
+    if error_count() > 0 {
+        return 1
+    }
+    eprintln("ok")
+    return 0
+}
+
+pub fn cmd_build(src: text, out: text, release: int, emit_ir: int, strict: int) -> int {
+    ll = compile_file(src, emit_ir, strict)
+    if len(ll) == 0 {
+        return 1
+    }
+    if emit_ir == 1 {
+        return 0
+    }
+    mut dest = out
+    if len(dest) == 0 {
+        dest = default_out(src)
+    }
+    code = link_host(ll, dest, release)
+    if code != 0 {
+        eprintln("link failed")
+        return 1
+    }
+    return 0
+}
+
+pub fn cmd_run(src: text, release: int, strict: int) -> int {
+    if cmd_build(src, default_out(src), release, 0, strict) != 0 {
+        return 1
+    }
+    h = argv_new()
+    argv_push(h, default_out(src))
+    code = argv_run(h)
+    argv_free(h)
+    return code
+}
+
+pub fn cmd_chips() -> int {
+    eprintln("rp2040 rp2350")
+    eprintln("stm32f030 stm32f103 stm32f401 stm32f411 stm32f407 stm32g071 stm32l476 stm32h743")
+    eprintln("nrf51822 nrf52832 nrf52840")
+    eprintln("samd21g18 samd51j19")
+    eprintln("esp32c3 esp32c6")
+    eprintln("gd32vf103 ch32v003 fe310")
+    eprintln("atmega328p atmega2560 atmega32u4")
+    return 0
+}
+
+fn flag_present(name: text) -> int {
+    mut i = 1
+    while i < args() {
+        if arg(i) == name {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn flag_value(name: text) -> text {
+    mut i = 1
+    while i < args() {
+        if arg(i) == name && i + 1 < args() {
+            return arg(i + 1)
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn source_arg() -> text {
+    mut i = 1
+    mut seen_cmd = 0
+    while i < args() {
+        a = arg(i)
+        if a == "-o" || a == "--target" || a == "--chip" || a == "-C" {
+            i = i + 2
+        } elif len(a) > 0 && slice(a, 0, 1) == "-" {
+            i = i + 1
+        } elif seen_cmd == 0 && (a == "build" || a == "run" || a == "check" || a == "test") {
+            seen_cmd = 1
+            i = i + 1
+        } else {
+            return a
+        }
+    }
+    return ""
+}
+
+pub fn usage() {
+    eprintln("buraaq 1.0.0 - self-hosted compiler")
+    eprintln("  buraaq build FILE.bq [-o OUT] [--release] [--strict] [--emit-ir]")
+    eprintln("  buraaq run FILE.bq")
+    eprintln("  buraaq check FILE.bq [--strict]")
+    eprintln("  buraaq test FILE.bq")
+    eprintln("  buraaq chips")
+    eprintln("  buraaq --version")
+}
+
+fn command_name() -> text {
+    mut i = 1
+    while i < args() {
+        a = arg(i)
+        if a == "-C" || a == "-o" || a == "--target" || a == "--chip" {
+            i = i + 2
+        } elif a == "--version" || a == "-v" || a == "--help" || a == "-h" {
+            return a
+        } elif len(a) > 0 && slice(a, 0, 1) == "-" {
+            i = i + 1
+        } else {
+            return a
+        }
+    }
+    return ""
+}
+
+fn cmd_doctor() -> int {
+    root = sysroot()
+    if len(root) == 0 {
+        eprintln("sysroot: MISSING")
+        return 1
+    }
+    println("sysroot: {root}")
+    println("clang: {clang_bin()}")
+    return 0
+}
+
+fn cmd_new() -> int {
+    name = ""
+    mut i = 1
+    while i < args() {
+        if arg(i) == "new" && i + 1 < args() {
+            name = arg(i + 1)
+        }
+        i = i + 1
+    }
+    if len(name) == 0 {
+        eprintln("buraaq new NAME --cli")
+        return 2
+    }
+    mkdir(name)
+    mkdir("{name}/src")
+    if !write("{name}/src/main.bq", "fn main() {\n    println(\"Hello, Buraaq!\")\n}\n") {
+        eprintln("cannot write {name}/src/main.bq")
+        return 1
+    }
+    return 0
+}
+
+pub fn dispatch() -> int {
+    if args() < 2 {
+        usage()
+        return 0
+    }
+    dir = flag_value("-C")
+    if len(dir) > 0 && !chdir(dir) {
+        eprintln("cannot enter {dir}")
+        return 1
+    }
+    cmd = command_name()
+    if cmd == "--version" || cmd == "-v" {
+        println("buraaq 1.0.0 self-hosted")
+        return 0
+    }
+    if cmd == "chips" {
+        return cmd_chips()
+    }
+    if cmd == "flash" {
+        eprintln("flash needs the vendor tool for that chip; the host emulator does not program a board")
+        return 1
+    }
+    if cmd == "doctor" {
+        return cmd_doctor()
+    }
+    if cmd == "new" {
+        return cmd_new()
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        usage()
+        return 0
+    }
+    src = source_arg()
+    if len(src) == 0 && exists("src/main.bq") {
+        src = "src/main.bq"
+    }
+    if len(src) == 0 {
+        usage()
+        return 2
+    }
+    strict = flag_present("--strict")
+    release = flag_present("--release")
+    if cmd == "check" {
+        return cmd_check(src, strict)
+    }
+    if cmd == "build" {
+        return cmd_build(src, flag_value("-o"), release, flag_present("--emit-ir"), strict)
+    }
+    if cmd == "run" || cmd == "test" {
+        return cmd_run(src, release, strict)
+    }
+    # `buraaq FILE.bq` runs the file.
+    if len(src) > 3 && slice(src, len(src) - 3, len(src)) == ".bq" {
+        return cmd_run(src, release, strict)
+    }
+    usage()
+    return 2
+}

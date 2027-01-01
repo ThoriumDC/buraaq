@@ -1,0 +1,146 @@
+# std.chip — pin, serial, ADC, PWM, I2C and SPI.
+# On the host, `buraaq build --chip NAME` links the emulator in
+# stdlib/chips/hal/host.c. That run checks the program. It does not flash a board.
+module std.chip
+
+extern c {
+    fn bqh_init() -> void
+    fn bqh_led_pin() -> c.int
+    fn bqh_chip_name() -> c.text
+    fn bqh_pin_mode(pin: c.int, mode: c.int) -> c.int
+    fn bqh_pin_write(pin: c.int, level: c.int) -> c.int
+    fn bqh_pin_read(pin: c.int) -> c.int
+    fn bqh_pin_toggle(pin: c.int) -> c.int
+    fn bqh_pin_named(name: c.text) -> c.int
+    fn bqh_wait_ms(ms: c.int) -> void
+    fn bqh_wait_us(us: c.int) -> void
+    fn bqh_millis() -> c.int
+    fn bqh_serial_begin(baud: c.int) -> c.int
+    fn bqh_serial_write(byte: c.int) -> void
+    fn bqh_adc_begin(pin: c.int) -> c.int
+    fn bqh_adc_read(pin: c.int) -> c.int
+    fn bqh_pwm_begin(pin: c.int, hz: c.int) -> c.int
+    fn bqh_pwm_write(pin: c.int, permille: c.int) -> c.int
+    fn bqh_i2c_begin(bus: c.int, hz: c.int) -> c.int
+    fn bqh_i2c_write_reg(bus: c.int, addr: c.int, reg: c.int, value: c.int) -> c.int
+    fn bqh_i2c_read_reg(bus: c.int, addr: c.int, reg: c.int) -> c.int
+    fn bqh_spi_begin(bus: c.int, hz: c.int, mode: c.int) -> c.int
+    fn bqh_spi_transfer(bus: c.int, byte: c.int) -> c.int
+}
+
+pub fn start() {
+    unsafe {
+        bqh_init()
+    }
+}
+
+pub fn name() -> text {
+    unsafe {
+        return bqh_chip_name()
+    }
+}
+
+pub fn led() -> int {
+    unsafe {
+        return bqh_led_pin()
+    }
+}
+
+pub fn pin(label: text) -> int {
+    unsafe {
+        return bqh_pin_named(label.to_c())
+    }
+}
+
+pub fn mode(pin: int, mode: int) -> bool {
+    unsafe {
+        return bqh_pin_mode(pin, mode) == 0
+    }
+}
+
+pub fn write(pin: int, level: int) -> bool {
+    unsafe {
+        return bqh_pin_write(pin, level) == 0
+    }
+}
+
+pub fn read(pin: int) -> int {
+    unsafe {
+        return bqh_pin_read(pin)
+    }
+}
+
+pub fn toggle(pin: int) -> bool {
+    unsafe {
+        return bqh_pin_toggle(pin) == 0
+    }
+}
+
+pub fn wait_ms(ms: int) {
+    unsafe {
+        bqh_wait_ms(ms)
+    }
+}
+
+pub fn millis() -> int {
+    unsafe {
+        return bqh_millis()
+    }
+}
+
+pub fn serial(baud: int) -> bool {
+    unsafe {
+        return bqh_serial_begin(baud) == 0
+    }
+}
+
+pub fn serial_write(byte: int) {
+    unsafe {
+        bqh_serial_write(byte)
+    }
+}
+
+pub fn adc(pin: int) -> int {
+    unsafe {
+        if bqh_adc_begin(pin) != 0 {
+            return -1
+        }
+        return bqh_adc_read(pin)
+    }
+}
+
+pub fn pwm(pin: int, hz: int, permille: int) -> bool {
+    unsafe {
+        if bqh_pwm_begin(pin, hz) != 0 {
+            return false
+        }
+        return bqh_pwm_write(pin, permille) == 0
+    }
+}
+
+pub fn i2c_write(addr: int, reg: int, value: int) -> bool {
+    unsafe {
+        if bqh_i2c_begin(0, 100000) != 0 {
+            return false
+        }
+        return bqh_i2c_write_reg(0, addr, reg, value) == 0
+    }
+}
+
+pub fn i2c_read(addr: int, reg: int) -> int {
+    unsafe {
+        if bqh_i2c_begin(0, 100000) != 0 {
+            return -1
+        }
+        return bqh_i2c_read_reg(0, addr, reg)
+    }
+}
+
+pub fn spi(byte: int) -> int {
+    unsafe {
+        if bqh_spi_begin(0, 1000000, 0) != 0 {
+            return -1
+        }
+        return bqh_spi_transfer(0, byte)
+    }
+}

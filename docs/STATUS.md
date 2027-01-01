@@ -56,7 +56,7 @@ Orbit rewrites wrapping `sum = sum * 3 + i` to affine matrix doubling (O(log n) 
 
 ## Self-host (honest)
 
-The **compiler** is written in Buraaq. A clone with clang links `compiler-buraaq/boot/stage0.ll` and rebuilds, packs, tests, and CI-proves it. The C runtime lives in `stdlib/runtime/`. Proof: [BOOTSTRAP.md](BOOTSTRAP.md#prove-the-chain).
+The **compiler** is written in Buraaq. A clone with clang links `compiler-buraaq/boot/stage0.ll` together with `stdlib/runtime/bq_core.c` and the other runtime sources, then rebuilds the compiler. Stage1 and stage2 IR of that compiler match. Heap text and lists are not freed automatically. Chip packs currently run on the host emulator described in [CHIPS.md](CHIPS.md); they do not flash a board. Proof: [BOOTSTRAP.md](BOOTSTRAP.md#prove-the-chain).
 
 ## Still hardening
 

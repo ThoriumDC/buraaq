@@ -1,0 +1,1525 @@
+# Recursive-descent parser. Produces the tree described in ast.bq.
+#
+# A newline ends a statement when the next token could start one: `(`, `[`, `-`,
+# `*`, `&` and `<`-free prefixes never continue the previous line outside
+# brackets. Inside brackets newlines are ignored.
+module parse
+
+use ast
+use lex
+
+# 0: cursor, 1: bracket depth, 2: struct literals disabled, 3: recovering
+static PS: List[int] = [0, 0, 0, 0]
+
+fn k() -> int {
+    return TKK[PS[0]]
+}
+
+fn cur() -> text {
+    return TKS[PS[0]]
+}
+
+fn adv() {
+    if TKK[PS[0]] != TK_EOF {
+        PS[0] = PS[0] + 1
+    }
+}
+
+fn peek_s(d: int) -> text {
+    i = PS[0] + d
+    if i < TKS.len() {
+        return TKS[i]
+    }
+    return ""
+}
+
+fn peek_k(d: int) -> int {
+    i = PS[0] + d
+    if i < TKK.len() {
+        return TKK[i]
+    }
+    return TK_EOF
+}
+
+fn is_op(s: text) -> bool {
+    return k() == TK_OP && cur() == s
+}
+
+fn is_word(s: text) -> bool {
+    return k() == TK_ID && cur() == s
+}
+
+fn peek_op(d: int, s: text) -> bool {
+    return peek_k(d) == TK_OP && peek_s(d) == s
+}
+
+fn take_op(s: text) -> bool {
+    if is_op(s) {
+        adv()
+        return true
+    }
+    return false
+}
+
+fn take_word(s: text) -> bool {
+    if is_word(s) {
+        adv()
+        return true
+    }
+    return false
+}
+
+fn shown() -> text {
+    if k() == TK_EOF {
+        return "end of file"
+    }
+    if k() == TK_STR || k() == TK_SBEG {
+        return "a string"
+    }
+    return "`{cur()}`"
+}
+
+fn need_op(s: text, what: text) {
+    if !take_op(s) {
+        err_at("E0102", "expected `{s}` {what}, found {shown()}", PS[0])
+    }
+}
+
+fn reserved(s: text) -> bool {
+    if s == "fn" || s == "if" || s == "elif" || s == "else" || s == "while" || s == "for" {
+        return true
+    }
+    if s == "match" || s == "return" || s == "break" || s == "continue" || s == "struct" {
+        return true
+    }
+    if s == "enum" || s == "trait" || s == "impl" || s == "use" || s == "pub" || s == "extern" {
+        return true
+    }
+    if s == "mut" || s == "ref" || s == "unsafe" || s == "spawn" || s == "await" || s == "async" {
+        return true
+    }
+    if s == "defer" || s == "true" || s == "false" || s == "none" || s == "in" || s == "as" {
+        return true
+    }
+    return s == "raise" || s == "const" || s == "static" || s == "give" || s == "not" || s == "loop"
+}
+
+fn need_name(what: text) -> text {
+    if k() == TK_ID && !reserved(cur()) {
+        s = cur()
+        adv()
+        return s
+    }
+    if k() == TK_ID {
+        err_at("E0102", "`{cur()}` is a keyword and cannot be {what}", PS[0])
+        adv()
+        return "?"
+    }
+    err_at("E0102", "expected {what}, found {shown()}", PS[0])
+    return "?"
+}
+
+# Appends `n` to the sibling list whose ends are kept in `ends`.
+fn link(ends: List[int], n: int) {
+    if n == 0 {
+        return
+    }
+    if ends[0] == 0 {
+        ends[0] = n
+    } else {
+        NX[ends[1]] = n
+    }
+    ends[1] = n
+}
+
+fn title_case(s: text) -> bool {
+    b = s.bytes()
+    if b.len() == 0 {
+        return false
+    }
+    if int(b[0]) < 65 || int(b[0]) > 90 {
+        return false
+    }
+    for c in b {
+        if int(c) >= 97 && int(c) <= 122 {
+            return true
+        }
+    }
+    return false
+}
+
+fn upper_first(s: text) -> bool {
+    c = byte_at(s, 0)
+    return c >= 65 && c <= 90
+}
+
+fn byte_at(s: text, i: int) -> int {
+    b = s.bytes()
+    if i < b.len() {
+        return int(b[i])
+    }
+    return 0
+}
+
+# ---- types ----
+
+fn p_type_args() -> int {
+    ends = [0, 0]
+    while !is_op("]") && k() != TK_EOF {
+        link(ends, p_type())
+        if !take_op(",") {
+            break
+        }
+    }
+    need_op("]", "to close the type arguments")
+    return ends[0]
+}
+
+pub fn p_type() -> int {
+    t = PS[0]
+    mut ty = 0
+    if take_op("*") {
+        ty = node(T_PTR, t)
+        if take_word("mut") {
+            NC[ty] = 1
+        } else {
+            take_word("const")
+        }
+        NA[ty] = p_type()
+        return ty
+    }
+    if take_word("dyn") {
+        ty = node_s(T_DYN, t, need_name("a trait name"))
+        return ty
+    }
+    if is_word("fn") {
+        adv()
+        ty = node(T_FN, t)
+        need_op("(", "after `fn` in a function type")
+        ends = [0, 0]
+        while !is_op(")") && k() != TK_EOF {
+            link(ends, p_type())
+            if !take_op(",") {
+                break
+            }
+        }
+        need_op(")", "to close the parameter types")
+        NB[ty] = ends[0]
+        if take_op("->") {
+            NA[ty] = p_type()
+        }
+        return ty
+    }
+    mut name = need_name("a type")
+    while is_op(".") {
+        adv()
+        part = need_name("a type name")
+        if name == "c" {
+            name = "c.{part}"
+        } else {
+            name = part
+        }
+    }
+    ty = node_s(T_NAME, t, name)
+    if is_op("[") && !peek_op(1, "]") && TKN[PS[0]] == 0 {
+        adv()
+        NB[ty] = p_type_args()
+    }
+    while is_op("[") && peek_op(1, "]") {
+        adv()
+        adv()
+        outer = node_s(T_NAME, t, "List")
+        NB[outer] = ty
+        ty = outer
+    }
+    return ty
+}
+
+# ---- expressions ----
+
+fn prec(op: text) -> int {
+    if op == "*" || op == "/" || op == "%" {
+        return 10
+    }
+    if op == "+" || op == "-" {
+        return 9
+    }
+    if op == "<<" || op == ">>" {
+        return 8
+    }
+    if op == "&" {
+        return 7
+    }
+    if op == "^" {
+        return 6
+    }
+    if op == "|" {
+        return 5
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        return 4
+    }
+    if op == "==" || op == "!=" {
+        return 3
+    }
+    if op == "&&" {
+        return 2
+    }
+    if op == "||" {
+        return 1
+    }
+    return 0
+}
+
+# Operators that may also begin a statement do not continue across a newline.
+fn breaks_line(op: text) -> bool {
+    if PS[1] > 0 || TKN[PS[0]] == 0 {
+        return false
+    }
+    return op == "-" || op == "*" || op == "&" || op == "(" || op == "["
+}
+
+pub fn p_expr() -> int {
+    t = PS[0]
+    left = p_bin(1)
+    if is_op("??") {
+        adv()
+        n = node_s(E_BIN, t, "??")
+        NT[n] = PS[0] - 1
+        NA[n] = left
+        NB[n] = p_expr()
+        return n
+    }
+    return left
+}
+
+fn p_bin(min: int) -> int {
+    mut left = p_unary()
+    while k() == TK_OP {
+        op = cur()
+        p = prec(op)
+        if p == 0 || p < min || breaks_line(op) {
+            break
+        }
+        n = node_s(E_BIN, PS[0], op)
+        adv()
+        NA[n] = left
+        NB[n] = p_bin(p + 1)
+        left = n
+    }
+    return left
+}
+
+fn p_unary() -> int {
+    return p_cast(p_prefix())
+}
+
+# Prefix operators bind tighter than `as`, so `&mut x as *mut int` casts the pointer.
+fn p_prefix() -> int {
+    t = PS[0]
+    if k() == TK_OP {
+        op = cur()
+        if op == "-" || op == "!" || op == "~" || op == "*" {
+            adv()
+            n = node_s(E_UN, t, op)
+            NA[n] = p_prefix()
+            return n
+        }
+        if op == "&" {
+            adv()
+            n = node_s(E_UN, t, "&")
+            if take_word("mut") {
+                NC[n] = 1
+            }
+            NA[n] = p_prefix()
+            return n
+        }
+    }
+    if k() == TK_ID {
+        w = cur()
+        if w == "not" {
+            adv()
+            n = node_s(E_UN, t, "!")
+            NA[n] = p_prefix()
+            return n
+        }
+        if w == "await" {
+            adv()
+            n = node(E_AWAIT, t)
+            NA[n] = p_prefix()
+            return n
+        }
+        if w == "ref" {
+            adv()
+            n = node_s(E_REF, t, "ref")
+            if take_word("mut") {
+                NS[n] = "ref mut"
+            }
+            NA[n] = p_prefix()
+            return n
+        }
+        if w == "give" {
+            adv()
+            n = node(E_GIVE, t)
+            NA[n] = p_prefix()
+            return n
+        }
+        if w == "copy" && peek_k(1) == TK_ID && TKN[PS[0] + 1] == 0 {
+            adv()
+            return p_prefix()
+        }
+        if w == "spawn" || w == "spawn_task" {
+            adv()
+            return p_spawn(t)
+        }
+    }
+    return p_postfix(p_primary())
+}
+
+fn p_cast(first: int) -> int {
+    mut n = first
+    while is_word("as") {
+        t = PS[0]
+        adv()
+        c = node(E_CAST, t)
+        NA[c] = n
+        NB[c] = p_type()
+        n = c
+    }
+    return n
+}
+
+# `spawn { }`, `spawn f(x)` and `spawn_task async { }` all run a block on a thread.
+fn p_spawn(t: int) -> int {
+    n = node(E_SPAWN, t)
+    take_word("async")
+    if is_op("{") {
+        NA[n] = p_block()
+        return n
+    }
+    b = node(E_BLOCK, PS[0])
+    s = node(S_EXPR, PS[0])
+    NA[s] = p_unary()
+    NB[b] = s
+    NA[n] = b
+    return n
+}
+
+fn p_args(close: text) -> int {
+    ends = [0, 0]
+    PS[1] = PS[1] + 1
+    saved = PS[2]
+    PS[2] = 0
+    while !is_op(close) && k() != TK_EOF {
+        before = PS[0]
+        link(ends, p_expr())
+        if !take_op(",") {
+            break
+        }
+        if PS[0] == before {
+            break
+        }
+    }
+    PS[1] = PS[1] - 1
+    PS[2] = saved
+    if !is_op(close) {
+        err_at("E0102", "expected `,` or `{close}`, found {shown()}", PS[0])
+        return ends[0]
+    }
+    adv()
+    return ends[0]
+}
+
+fn p_postfix(first: int) -> int {
+    mut n = first
+    while k() == TK_OP {
+        op = cur()
+        t = PS[0]
+        if breaks_line(op) {
+            break
+        }
+        if op == "(" {
+            adv()
+            c = node(E_CALL, t)
+            NA[c] = n
+            NB[c] = p_args(")")
+            n = c
+        } elif op == "[" {
+            adv()
+            if take_op("]") {
+                d = node(E_DEREF, t)
+                NA[d] = n
+                n = d
+            } else {
+                d = node(E_INDEX, t)
+                NA[d] = n
+                PS[1] = PS[1] + 1
+                saved = PS[2]
+                PS[2] = 0
+                NB[d] = p_expr()
+                PS[1] = PS[1] - 1
+                PS[2] = saved
+                need_op("]", "to close the index")
+                n = d
+            }
+        } elif op == "." {
+            adv()
+            f = node(E_FIELD, PS[0])
+            NA[f] = n
+            if k() == TK_ID {
+                NS[f] = cur()
+                adv()
+            } else {
+                err_at("E0102", "expected a field or method name after `.`, found {shown()}", PS[0])
+            }
+            if PS[2] == 0 && upper_first(NS[f]) && looks_struct_body(0) {
+                NC[f] = 1
+                NB[f] = p_field_inits()
+            }
+            n = f
+        } elif op == "?" {
+            adv()
+            q = node(E_TRY, t)
+            NA[q] = n
+            n = q
+        } else {
+            break
+        }
+    }
+    return n
+}
+
+fn p_interp(t: int) -> int {
+    n = node(E_INTERP, t)
+    ends = [0, 0]
+    link(ends, node_s(E_STR, t, cur()))
+    adv()
+    PS[1] = PS[1] + 1
+    saved = PS[2]
+    PS[2] = 0
+    while true {
+        e = p_expr()
+        f = node(E_FMT, NT[e])
+        NA[f] = e
+        if k() == TK_FMT {
+            NS[f] = cur()
+            adv()
+        }
+        link(ends, f)
+        if k() == TK_SMID {
+            link(ends, node_s(E_STR, PS[0], cur()))
+            adv()
+        } elif k() == TK_SEND {
+            link(ends, node_s(E_STR, PS[0], cur()))
+            adv()
+            break
+        } else {
+            err_at("E0102", "this is not a single expression; write `\\\{` for a literal brace", PS[0])
+            while k() != TK_SEND && k() != TK_EOF {
+                adv()
+            }
+            adv()
+            break
+        }
+    }
+    PS[1] = PS[1] - 1
+    PS[2] = saved
+    NB[n] = ends[0]
+    return n
+}
+
+fn looks_struct_body(d: int) -> bool {
+    if !peek_op(d, "{") {
+        return false
+    }
+    if peek_op(d + 1, "}") {
+        return true
+    }
+    return peek_k(d + 1) == TK_ID && (peek_op(d + 2, ":") || peek_op(d + 2, ",") || peek_op(d + 2, "}"))
+}
+
+fn p_struct_lit(ty: int, t: int) -> int {
+    n = node(E_STRUCT, t)
+    NA[n] = ty
+    NB[n] = p_field_inits()
+    return n
+}
+
+pub fn p_field_inits() -> int {
+    need_op("{", "to open the fields")
+    ends = [0, 0]
+    PS[1] = PS[1] + 1
+    saved = PS[2]
+    PS[2] = 0
+    while !is_op("}") && k() != TK_EOF {
+        ft = PS[0]
+        f = node_s(E_FINIT, ft, need_name("a field name"))
+        if take_op(":") {
+            NA[f] = p_expr()
+        } else {
+            NA[f] = node_s(E_NAME, ft, NS[f])
+        }
+        link(ends, f)
+        take_op(",")
+        if PS[0] == ft {
+            adv()
+        }
+    }
+    PS[1] = PS[1] - 1
+    PS[2] = saved
+    need_op("}", "to close the fields")
+    return ends[0]
+}
+
+# Skips a balanced `[...]` starting at offset `d`; returns the offset after it.
+fn after_brackets(d: int) -> int {
+    mut depth = 0
+    mut i = d
+    while peek_k(i) != TK_EOF {
+        if peek_op(i, "[") {
+            depth = depth + 1
+        } elif peek_op(i, "]") {
+            depth = depth - 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn p_list(t: int) -> int {
+    adv()
+    PS[1] = PS[1] + 1
+    saved = PS[2]
+    PS[2] = 0
+    ends = [0, 0]
+    mut n = 0
+    while !is_op("]") && k() != TK_EOF {
+        e = p_expr()
+        if ends[0] == 0 && take_op(";") {
+            n = node(E_FILL, t)
+            NA[n] = e
+            NB[n] = p_expr()
+            break
+        }
+        link(ends, e)
+        if !take_op(",") {
+            break
+        }
+    }
+    PS[1] = PS[1] - 1
+    PS[2] = saved
+    need_op("]", "to close the list")
+    if n == 0 {
+        n = node(E_LIST, t)
+        NB[n] = ends[0]
+    }
+    return n
+}
+
+fn p_map(t: int) -> int {
+    adv()
+    PS[1] = PS[1] + 1
+    saved = PS[2]
+    PS[2] = 0
+    ends = [0, 0]
+    while !is_op("}") && k() != TK_EOF {
+        kv = node(E_KV, PS[0])
+        NA[kv] = p_expr()
+        need_op(":", "between a key and its value")
+        NB[kv] = p_expr()
+        link(ends, kv)
+        if !take_op(",") {
+            break
+        }
+    }
+    PS[1] = PS[1] - 1
+    PS[2] = saved
+    need_op("}", "to close the map")
+    n = node(E_MAP, t)
+    NB[n] = ends[0]
+    return n
+}
+
+fn p_primary() -> int {
+    t = PS[0]
+    kind = k()
+    s = cur()
+    if kind == TK_INT {
+        adv()
+        return node_s(E_INT, t, s)
+    }
+    if kind == TK_FLOAT {
+        adv()
+        return node_s(E_FLOAT, t, s)
+    }
+    if kind == TK_STR {
+        adv()
+        return node_s(E_STR, t, s)
+    }
+    if kind == TK_BYTES {
+        adv()
+        return node_s(E_BYTES, t, s)
+    }
+    if kind == TK_CHAR {
+        adv()
+        return node_s(E_CHAR, t, s)
+    }
+    if kind == TK_SBEG {
+        return p_interp(t)
+    }
+    if kind == TK_OP {
+        if s == "(" {
+            adv()
+            PS[1] = PS[1] + 1
+            saved = PS[2]
+            PS[2] = 0
+            e = p_expr()
+            PS[1] = PS[1] - 1
+            PS[2] = saved
+            need_op(")", "to close the parenthesis")
+            return e
+        }
+        if s == "[" {
+            return p_list(t)
+        }
+        if s == "{" {
+            if peek_op(1, "}") || peek_op(2, ":") {
+                return p_map(t)
+            }
+            return p_block()
+        }
+        if s == "." && peek_k(1) == TK_ID {
+            adv()
+            n = node_s(E_DOT, t, cur())
+            adv()
+            if looks_struct_body(0) && PS[2] == 0 {
+                NC[n] = 1
+                NB[n] = p_field_inits()
+            }
+            return n
+        }
+    }
+    if kind == TK_ID {
+        return p_word(t, s)
+    }
+    err_at("E0102", "expected an expression, found {shown()}", t)
+    adv()
+    return node_s(E_INT, t, "0")
+}
+
+fn p_word(t: int, s: text) -> int {
+    if s == "true" || s == "false" {
+        adv()
+        return node_s(E_BOOL, t, s)
+    }
+    if s == "none" {
+        adv()
+        return node(E_NONE, t)
+    }
+    if (s == "some" || s == "ok" || s == "err") && peek_op(1, "(") {
+        adv()
+        adv()
+        n = node_s(E_WRAP, t, s)
+        NA[n] = p_args(")")
+        return n
+    }
+    if s == "if" {
+        return p_if()
+    }
+    if s == "match" {
+        return p_match()
+    }
+    if s == "unsafe" {
+        adv()
+        n = node(E_UNSAFE, t)
+        NA[n] = p_block()
+        return n
+    }
+    if s == "async" && peek_op(1, "{") {
+        adv()
+        return p_block()
+    }
+    if s == "new" && peek_k(1) == TK_ID && title_case(peek_s(1)) {
+        adv()
+        n = node(E_TYPE, t)
+        NB[n] = p_type()
+        if take_op("(") {
+            need_op(")", "after `new Type(`")
+        }
+        NC[n] = 1
+        return n
+    }
+    if reserved(s) {
+        err_at("E0102", "`{s}` cannot start an expression", t)
+        adv()
+        return node_s(E_INT, t, "0")
+    }
+    # `Name { field: ... }`, `Name[T] { ... }` and `Name[T].new()`.
+    if upper_first(s) {
+        if peek_op(1, "{") && PS[2] == 0 && looks_struct_body(1) {
+            ty = node_s(T_NAME, t, s)
+            adv()
+            return p_struct_lit(ty, t)
+        }
+        if peek_op(1, "[") && TKN[t + 1] == 0 && title_case(s) {
+            d = after_brackets(1)
+            if peek_op(d, ".") || peek_op(d, "{") || peek_op(d, "(") {
+                ty = p_type()
+                if is_op("{") {
+                    return p_struct_lit(ty, t)
+                }
+                n = node(E_TYPE, t)
+                NB[n] = ty
+                return n
+            }
+        }
+    }
+    adv()
+    return node_s(E_NAME, t, s)
+}
+
+fn p_cond() -> int {
+    saved = PS[2]
+    PS[2] = 1
+    e = p_expr()
+    PS[2] = saved
+    return e
+}
+
+fn p_if() -> int {
+    t = PS[0]
+    adv()
+    n = node(E_IF, t)
+    NA[n] = p_cond()
+    NB[n] = p_block()
+    if is_word("elif") {
+        NC[n] = p_if()
+    } elif take_word("else") {
+        if is_word("if") {
+            NC[n] = p_if()
+        } else {
+            NC[n] = p_block()
+        }
+    }
+    return n
+}
+
+fn p_pattern() -> int {
+    t = PS[0]
+    if is_word("_") {
+        adv()
+        return node(P_WILD, t)
+    }
+    dot = take_op(".")
+    if k() == TK_ID && (dot || upper_first(cur())) {
+        mut name = cur()
+        adv()
+        while !dot && is_op(".") {
+            adv()
+            name = cur()
+            adv()
+        }
+        n = node_s(P_VARIANT, t, name)
+        ends = [0, 0]
+        if take_op("(") {
+            while !is_op(")") && k() != TK_EOF {
+                link(ends, p_pattern())
+                if !take_op(",") {
+                    break
+                }
+            }
+            need_op(")", "to close the pattern")
+        } elif is_op("{") {
+            adv()
+            NC[n] = 1
+            while !is_op("}") && k() != TK_EOF {
+                ft = PS[0]
+                f = node_s(P_BIND, ft, need_name("a field name"))
+                if take_op(":") {
+                    NA[f] = p_pattern()
+                }
+                link(ends, f)
+                if !take_op(",") {
+                    break
+                }
+            }
+            need_op("}", "to close the pattern")
+        }
+        NA[n] = ends[0]
+        return n
+    }
+    if is_word("none") {
+        adv()
+        return node_s(P_VARIANT, t, "None")
+    }
+    if k() == TK_ID && !reserved(cur()) {
+        n = node_s(P_BIND, t, cur())
+        adv()
+        return n
+    }
+    e = p_bin(5)
+    if is_op("..") || is_op("..=") {
+        n = node_s(P_RANGE, t, cur())
+        adv()
+        NA[n] = e
+        NB[n] = p_bin(5)
+        return n
+    }
+    n = node(P_LIT, t)
+    NA[n] = e
+    return n
+}
+
+fn p_match() -> int {
+    t = PS[0]
+    adv()
+    n = node(E_MATCH, t)
+    NA[n] = p_cond()
+    need_op("{", "to open the match arms")
+    saved_depth = PS[1]
+    saved_struct = PS[2]
+    PS[1] = 0
+    PS[2] = 0
+    ends = [0, 0]
+    while !is_op("}") && k() != TK_EOF {
+        start = PS[0]
+        arm = node(E_ARM, start)
+        pats = [0, 0]
+        link(pats, p_pattern())
+        while take_op("|") {
+            link(pats, p_pattern())
+        }
+        NA[arm] = pats[0]
+        if take_word("if") {
+            NB[arm] = p_cond()
+        }
+        need_op("=>", "after the pattern")
+        NC[arm] = p_arm_body()
+        link(ends, arm)
+        take_op(",")
+        if PS[0] == start {
+            adv()
+        }
+    }
+    need_op("}", "to close the match")
+    PS[1] = saved_depth
+    PS[2] = saved_struct
+    NB[n] = ends[0]
+    return n
+}
+
+# An arm body is a block, an expression, or a single statement such as `return`.
+fn p_arm_body() -> int {
+    if is_op("{") && !peek_op(2, ":") {
+        return p_block()
+    }
+    b = node(E_BLOCK, PS[0])
+    NB[b] = p_stmt()
+    return b
+}
+
+# ---- statements ----
+
+pub fn p_block() -> int {
+    t = PS[0]
+    n = node(E_BLOCK, t)
+    if !take_op("{") {
+        err_at("E0102", "expected `\{` to open a block, found {shown()}", PS[0])
+        return n
+    }
+    saved_depth = PS[1]
+    saved_struct = PS[2]
+    PS[1] = 0
+    PS[2] = 0
+    ends = [0, 0]
+    while !is_op("}") && k() != TK_EOF {
+        start = PS[0]
+        errs = D_SEV.len()
+        st = p_stmt()
+        link(ends, st)
+        mut semi = false
+        while take_op(";") {
+            semi = true
+        }
+        if semi {
+            # A trailing `;` discards the value.
+            NC[n] = 1
+        } else {
+            NC[n] = 0
+        }
+        if D_SEV.len() > errs {
+            p_recover()
+        } elif !semi && !is_op("}") && TKN[PS[0]] == 0 && k() != TK_EOF {
+            err_at("E0102", "expected a new line before {shown()}", PS[0])
+            p_recover()
+        }
+        if PS[0] == start {
+            adv()
+        }
+    }
+    if !take_op("}") {
+        err_at("E0105", "this block is never closed", t)
+    }
+    PS[1] = saved_depth
+    PS[2] = saved_struct
+    NB[n] = ends[0]
+    return n
+}
+
+# After an error, continue at the next line so one mistake gives one message.
+fn p_recover() {
+    while k() != TK_EOF && TKN[PS[0]] == 0 && !is_op("}") {
+        adv()
+    }
+}
+
+fn is_assign_op(s: text) -> bool {
+    if s == "=" || s == "+=" || s == "-=" || s == "*=" || s == "/=" || s == "%=" {
+        return true
+    }
+    return s == "&=" || s == "|=" || s == "^=" || s == "<<=" || s == ">>="
+}
+
+fn p_let(t: int, is_mut: int, refmode: int) -> int {
+    n = node(S_LET, PS[0])
+    NS[n] = need_name("a variable name")
+    NC[n] = is_mut
+    ND[n] = refmode
+    if take_op(":") {
+        NA[n] = p_type()
+    }
+    if take_op("=") {
+        NB[n] = p_expr()
+    } else {
+        err_at("E0303", "`{NS[n]}` needs a value here", NT[n])
+    }
+    return n
+}
+
+fn p_for(t: int, parallel: int) -> int {
+    adv()
+    n = node(S_FOR, t)
+    ND[n] = parallel
+    NE[n] = PS[0]
+    NS[n] = need_name("a loop variable")
+    if take_op(",") {
+        NC[n] = node(I_NAME, PS[0])
+        NS[NC[n]] = need_name("a second loop variable")
+    }
+    if !take_word("in") {
+        err_at("E0102", "expected `in`, found {shown()}", PS[0])
+    }
+    saved = PS[2]
+    PS[2] = 1
+    e = p_expr()
+    if is_op("..") || is_op("..=") {
+        r = node_s(E_RANGE, PS[0], cur())
+        adv()
+        NA[r] = e
+        NB[r] = p_expr()
+        NA[n] = r
+    } else {
+        NA[n] = e
+    }
+    PS[2] = saved
+    NB[n] = p_block()
+    return n
+}
+
+pub fn p_stmt() -> int {
+    t = PS[0]
+    if k() == TK_ID {
+        w = cur()
+        if w == "mut" {
+            adv()
+            return p_let(t, 1, 0)
+        }
+        if w == "let" {
+            adv()
+            if take_word("mut") {
+                return p_let(t, 1, 0)
+            }
+            return p_let(t, 0, 0)
+        }
+        if w == "ref" && (peek_op(2, "=") || (peek_s(1) == "mut" && peek_op(3, "="))) {
+            adv()
+            if take_word("mut") {
+                return p_let(t, 1, 2)
+            }
+            return p_let(t, 0, 1)
+        }
+        if w == "const" {
+            adv()
+            return p_let(t, 0, 0)
+        }
+        if w == "return" {
+            adv()
+            n = node(S_RETURN, t)
+            if !is_op("}") && !is_op(";") && !is_op(",") && TKN[PS[0]] == 0 {
+                NA[n] = p_expr()
+            }
+            return n
+        }
+        if w == "break" {
+            adv()
+            return node(S_BREAK, t)
+        }
+        if w == "continue" {
+            adv()
+            return node(S_CONTINUE, t)
+        }
+        if w == "while" {
+            adv()
+            n = node(S_WHILE, t)
+            NA[n] = p_cond()
+            NB[n] = p_block()
+            return n
+        }
+        if w == "loop" && peek_op(1, "{") {
+            adv()
+            n = node(S_LOOP, t)
+            NB[n] = p_block()
+            return n
+        }
+        if w == "for" {
+            return p_for(t, 0)
+        }
+        if w == "parallel" && peek_s(1) == "for" {
+            adv()
+            return p_for(t, 1)
+        }
+        if w == "defer" {
+            adv()
+            n = node(S_DEFER, t)
+            if is_op("{") {
+                NA[n] = p_block()
+            } else {
+                b = node(E_BLOCK, PS[0])
+                NB[b] = p_stmt()
+                NA[n] = b
+            }
+            return n
+        }
+        if w == "raise" {
+            adv()
+            n = node(S_RAISE, t)
+            NA[n] = p_expr()
+            return n
+        }
+        if peek_op(1, ":") && !reserved(w) {
+            return p_let(t, 0, 0)
+        }
+    }
+    if is_op("{") {
+        n = node(S_EXPR, t)
+        NA[n] = p_block()
+        return n
+    }
+    e = p_expr()
+    if k() == TK_OP && is_assign_op(cur()) {
+        n = node_s(S_ASSIGN, PS[0], cur())
+        adv()
+        NA[n] = e
+        NB[n] = p_expr()
+        return n
+    }
+    n = node(S_EXPR, t)
+    NA[n] = e
+    return n
+}
+
+# ---- items ----
+
+fn p_tparams() -> int {
+    if !take_op("[") {
+        return 0
+    }
+    ends = [0, 0]
+    while !is_op("]") && k() != TK_EOF {
+        t = PS[0]
+        p = node_s(I_TPARAM, t, need_name("a type parameter"))
+        if take_op(":") {
+            bounds = [0, 0]
+            link(bounds, p_type())
+            while take_op("+") {
+                link(bounds, p_type())
+            }
+            NA[p] = bounds[0]
+        }
+        link(ends, p)
+        if !take_op(",") {
+            break
+        }
+    }
+    need_op("]", "to close the type parameters")
+    return ends[0]
+}
+
+fn p_params(f: int) -> int {
+    need_op("(", "to open the parameters")
+    ends = [0, 0]
+    while !is_op(")") && k() != TK_EOF {
+        t = PS[0]
+        if take_op("...") {
+            ND[f] = ND[f] | FL_VARARG
+            continue
+        }
+        mut mode = 0
+        if take_word("ref") {
+            mode = 1
+            if take_word("mut") {
+                mode = 2
+            }
+        } elif take_word("mut") {
+            mode = 3
+        }
+        if is_op("&") {
+            err_at("E0102", "write `ref` or `ref mut` instead of `&`", PS[0])
+            adv()
+        }
+        pt = PS[0]
+        p = node_s(I_PARAM, pt, need_name("a parameter name"))
+        NC[p] = mode
+        if take_op(":") {
+            NA[p] = p_type()
+        } elif NS[p] != "self" {
+            err_at("E0102", "parameter `{NS[p]}` needs a type", pt)
+        }
+        link(ends, p)
+        if !take_op(",") && !is_op(")") {
+            err_at("E0102", "expected `,` or `)`, found {shown()}", PS[0])
+            p_recover()
+            break
+        }
+        if PS[0] == t {
+            break
+        }
+    }
+    need_op(")", "to close the parameters")
+    return ends[0]
+}
+
+pub fn p_fn(flags: int, needs_body: int) -> int {
+    adv()
+    t = PS[0]
+    f = node_s(I_FN, t, need_name("a function name"))
+    ND[f] = flags
+    NE[f] = p_tparams()
+    NA[f] = p_params(f)
+    if take_word("throws") {
+        NF[f] = p_type()
+    }
+    if take_op("->") {
+        NB[f] = p_type()
+    }
+    if take_word("throws") {
+        NF[f] = p_type()
+    }
+    if take_word("where") {
+        while !is_op("{") && k() != TK_EOF {
+            adv()
+        }
+    }
+    if is_op("{") {
+        NC[f] = p_block()
+    } elif needs_body == 1 {
+        err_at("E0102", "expected a function body, found {shown()}", PS[0])
+        p_recover()
+    }
+    return f
+}
+
+fn p_flags() -> int {
+    mut flags = 0
+    while k() == TK_ID {
+        if is_word("pub") {
+            flags = flags | FL_PUB
+        } elif is_word("unsafe") && peek_s(1) != "{" {
+            flags = flags | FL_UNSAFE
+        } elif is_word("async") {
+            flags = flags | FL_ASYNC
+        } else {
+            break
+        }
+        adv()
+    }
+    return flags
+}
+
+fn p_struct(flags: int) -> int {
+    adv()
+    t = PS[0]
+    n = node_s(I_STRUCT, t, need_name("a struct name"))
+    ND[n] = flags
+    NE[n] = p_tparams()
+    need_op("{", "to open the struct")
+    fields = [0, 0]
+    methods = [0, 0]
+    while !is_op("}") && k() != TK_EOF {
+        start = PS[0]
+        fl = p_flags()
+        if is_word("fn") {
+            link(methods, p_fn(fl, 1))
+        } elif is_word("drop") && peek_s(1) == "fn" {
+            adv()
+            adv()
+            NC[n] = p_block()
+        } else {
+            ft = PS[0]
+            fd = node_s(I_FIELD, ft, need_name("a field name"))
+            need_op(":", "after a field name")
+            NA[fd] = p_type()
+            link(fields, fd)
+            take_op(",")
+        }
+        if PS[0] == start {
+            adv()
+        }
+    }
+    need_op("}", "to close the struct")
+    NA[n] = fields[0]
+    NB[n] = methods[0]
+    return n
+}
+
+fn p_enum(flags: int) -> int {
+    adv()
+    t = PS[0]
+    n = node_s(I_ENUM, t, need_name("an enum name"))
+    ND[n] = flags
+    NE[n] = p_tparams()
+    need_op("{", "to open the enum")
+    ends = [0, 0]
+    methods = [0, 0]
+    while !is_op("}") && k() != TK_EOF {
+        start = PS[0]
+        if is_word("fn") || is_word("pub") {
+            link(methods, p_fn(p_flags(), 1))
+            continue
+        }
+        v = node_s(I_VARIANT, start, need_name("a variant name"))
+        fields = [0, 0]
+        if take_op("(") {
+            while !is_op(")") && k() != TK_EOF {
+                fd = node(I_FIELD, PS[0])
+                NA[fd] = p_type()
+                link(fields, fd)
+                if !take_op(",") {
+                    break
+                }
+            }
+            need_op(")", "to close the variant")
+        } elif take_op("{") {
+            NC[v] = 1
+            while !is_op("}") && k() != TK_EOF {
+                fd = node_s(I_FIELD, PS[0], need_name("a field name"))
+                need_op(":", "after a field name")
+                NA[fd] = p_type()
+                link(fields, fd)
+                if !take_op(",") {
+                    break
+                }
+            }
+            need_op("}", "to close the variant")
+        }
+        NA[v] = fields[0]
+        link(ends, v)
+        take_op(",")
+        if PS[0] == start {
+            adv()
+        }
+    }
+    need_op("}", "to close the enum")
+    NA[n] = ends[0]
+    NB[n] = methods[0]
+    return n
+}
+
+fn p_fns_until_close(needs_body: int) -> int {
+    need_op("{", "to open the body")
+    ends = [0, 0]
+    while !is_op("}") && k() != TK_EOF {
+        start = PS[0]
+        fl = p_flags()
+        if is_word("fn") {
+            link(ends, p_fn(fl, needs_body))
+        } else {
+            err_at("E0102", "expected `fn`, found {shown()}", PS[0])
+            adv()
+            p_recover()
+        }
+        take_op(";")
+        if PS[0] == start {
+            adv()
+        }
+    }
+    need_op("}", "to close the body")
+    return ends[0]
+}
+
+fn p_use() -> int {
+    adv()
+    t = PS[0]
+    n = node(I_USE, t)
+    mut path = need_name("a module")
+    ends = [0, 0]
+    while take_op(".") {
+        if take_op("{") {
+            while k() == TK_ID {
+                link(ends, node_s(I_NAME, PS[0], cur()))
+                adv()
+                if !take_op(",") {
+                    break
+                }
+            }
+            need_op("}", "to close the names")
+            break
+        }
+        if k() == TK_ID {
+            path = "{path}.{cur()}"
+            adv()
+        } else {
+            err_at("E0102", "expected a name after `.`, found {shown()}", PS[0])
+            break
+        }
+    }
+    NS[n] = path
+    NB[n] = ends[0]
+    return n
+}
+
+# Attributes: `#[interrupt]` marks a handler; the others are accepted.
+fn p_attrs() -> int {
+    mut flags = 0
+    while is_op("#[") {
+        adv()
+        mut depth = 1
+        while depth > 0 && k() != TK_EOF {
+            if is_op("[") {
+                depth = depth + 1
+            } elif is_op("]") {
+                depth = depth - 1
+            } elif is_word("interrupt") {
+                flags = flags | FL_INTERRUPT
+            } elif depth == 1 && k() == TK_ID {
+                a = cur()
+                if a != "inline" && a != "cold" && a != "export" && a != "test" && a != "c" {
+                    warn_at("W0107", "attribute `{a}` has no effect", PS[0])
+                }
+            }
+            adv()
+        }
+    }
+    return flags
+}
+
+# Parse one whole file; returns its first item.
+pub fn parse_tokens(file: int) -> int {
+    PS[0] = F_TOK[file]
+    PS[1] = 0
+    PS[2] = 0
+    ends = [0, 0]
+    while k() != TK_EOF {
+        t = PS[0]
+        attrs = p_attrs()
+        flags = p_flags() | attrs
+        w = cur()
+        if k() != TK_ID {
+            err_at("E0102", "expected an item such as `fn` or `struct`, found {shown()}", PS[0])
+            adv()
+            p_recover()
+        } elif w == "fn" {
+            link(ends, p_fn(flags, 1))
+        } elif w == "struct" {
+            link(ends, p_struct(flags))
+        } elif w == "enum" {
+            link(ends, p_enum(flags))
+        } elif w == "trait" {
+            adv()
+            nt = PS[0]
+            n = node_s(I_TRAIT, nt, need_name("a trait name"))
+            ND[n] = flags
+            NE[n] = p_tparams()
+            NA[n] = p_fns_until_close(0)
+            link(ends, n)
+        } elif w == "impl" {
+            adv()
+            n = node(I_IMPL, t)
+            NE[n] = p_tparams()
+            first = p_type()
+            if take_word("for") {
+                NC[n] = first
+                NA[n] = p_type()
+            } else {
+                NA[n] = first
+            }
+            NB[n] = p_fns_until_close(1)
+            link(ends, n)
+        } elif w == "const" || w == "static" {
+            adv()
+            mut kind = I_CONST
+            if w == "static" {
+                kind = I_STATIC
+            }
+            m = take_word("mut")
+            nt = PS[0]
+            n = node_s(kind, nt, need_name("a name"))
+            ND[n] = flags
+            if m {
+                NC[n] = 1
+            }
+            if take_op(":") {
+                NA[n] = p_type()
+            }
+            need_op("=", "and a value")
+            NB[n] = p_expr()
+            link(ends, n)
+        } elif w == "type" {
+            adv()
+            nt = PS[0]
+            n = node_s(I_ALIAS, nt, need_name("a type name"))
+            ND[n] = flags
+            need_op("=", "after the alias name")
+            NA[n] = p_type()
+            link(ends, n)
+        } elif w == "use" || w == "import" {
+            link(ends, p_use())
+        } elif w == "module" {
+            adv()
+            need_name("a module name")
+            while take_op(".") {
+                adv()
+            }
+        } elif w == "extern" {
+            adv()
+            take_word("c")
+            n = node(I_EXTERN, t)
+            NB[n] = p_fns_until_close(0)
+            link(ends, n)
+        } elif w == "test" {
+            adv()
+            n = node(I_TEST, t)
+            if k() == TK_STR {
+                NS[n] = cur()
+                adv()
+            } else {
+                err_at("E0102", "a test needs a name in quotes", PS[0])
+            }
+            NC[n] = p_block()
+            link(ends, n)
+        } else {
+            err_at("E0102", "expected an item such as `fn` or `struct`, found {shown()}", PS[0])
+            adv()
+            p_recover()
+        }
+        while take_op(";") {
+        }
+        if PS[0] == t {
+            adv()
+        }
+    }
+    return ends[0]
+}

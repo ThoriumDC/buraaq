@@ -5,8 +5,13 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $Dist = Join-Path $Root "dist"
 $GuestSrc = Join-Path $Root "compiler-buraaq\src\main.bq"
-$Rt = Join-Path $Root "stdlib\runtime\buraaq_rt.c"
-$Std = Join-Path $Root "stdlib\runtime\buraaq_std.c"
+$RtDir = Join-Path $Root "stdlib\runtime"
+$Rts = @(
+    "bq_core.c", "buraaq_rt.c", "buraaq_std.c", "buraaq_board.c", "buraaq_grid.c",
+    "buraaq_hold.c", "buraaq_stream.c", "buraaq_gfx.c", "buraaq_lumen.c",
+    "buraaq_ai.c", "buraaq_flowdesk.c", "buraaq_server.c"
+) | ForEach-Object { Join-Path $RtDir $_ }
+$env:BURAAQ_SYSROOT = Join-Path $Root "stdlib"
 $Out = Join-Path $Dist "buraaq.exe"
 
 function Find-Clang {
@@ -20,7 +25,7 @@ function Find-Clang {
 
 function Link-Guest($ir, $exe) {
     $libs = @("-lwininet", "-ladvapi32", "-lws2_32")
-    & $Clang -Wno-override-module -Wno-deprecated-declarations -O2 -fuse-ld=lld -o $exe $ir $Rt $Std @libs
+    & $Clang -Wno-override-module -Wno-deprecated-declarations -O2 -fuse-ld=lld -o $exe $ir @Rts @libs
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "clang link of $exe failed" }
 }
 
@@ -58,7 +63,7 @@ function Copy-Sysroot {
     $sys = Join-Path $Dist "sysroot"
     New-Item -ItemType Directory -Force -Path (Join-Path $sys "runtime") | Out-Null
     $stdlib = Join-Path $Root "stdlib"
-    foreach ($part in @("src", "runtime")) {
+    foreach ($part in @("src", "runtime", "chips")) {
         $from = Join-Path $stdlib $part
         $to = Join-Path $sys $part
         if (Test-Path $from) {
@@ -66,7 +71,8 @@ function Copy-Sysroot {
             Copy-Item -Recurse $from $to
         }
     }
-    Copy-Item -Force $Rt (Join-Path $sys "runtime\buraaq_rt.c")
+    Copy-Item -Force (Join-Path $RtDir "buraaq_rt.c") (Join-Path $sys "runtime\buraaq_rt.c")
+    Copy-Item -Force (Join-Path $RtDir "bq_core.c") (Join-Path $sys "runtime\bq_core.c")
     $pkg = Join-Path $stdlib "buraaq.pkg"
     if (Test-Path $pkg) { Copy-Item -Force $pkg (Join-Path $sys "buraaq.pkg") }
 }
@@ -80,7 +86,7 @@ $Ir = Join-Path $Work "guest.ll"
 $Err = Join-Path $Work "guest.err"
 $Stage1 = Join-Path $Work "stage1.exe"
 
-$code = cmd /c "`"$Stage0`" llvm `"$GuestSrc`" > `"$Ir`" 2> `"$Err`""
+$code = cmd /c "`"$Stage0`" build `"$GuestSrc`" --emit-ir -o `"$Ir`" 2> `"$Err`""
 if ($LASTEXITCODE -ne 0) {
     throw "stage0 llvm failed: $(Get-Content -Raw $Err -ErrorAction SilentlyContinue)"
 }
