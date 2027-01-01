@@ -51,7 +51,7 @@ function Find-Stage0 {
         if (Test-Path $c) {
             $v = Probe-Version $c
             if ($v -match "sysroot: MISSING") { continue }
-            if ($v -match "self-hosted") { return $c }
+            if ($v -match "buraaq 1\.0\.0 self-hosted") { return $c }
         }
     }
     $ir = Join-Path $Root "compiler-buraaq\boot\stage0.ll"

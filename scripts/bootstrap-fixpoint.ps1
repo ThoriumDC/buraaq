@@ -17,9 +17,15 @@ foreach ($c in @(
     (Join-Path $Root "dist\buraaq.exe"),
     (Join-Path $Root "compiler-buraaq\target\debug\buraaq-compiler.exe")
 )) {
-    if (Test-Path $c) { $bq = $c; break }
+    if (-not (Test-Path $c)) { continue }
+    $verOut = Join-Path $env:TEMP "bq-fixpoint-ver.out"
+    $verErr = Join-Path $env:TEMP "bq-fixpoint-ver.err"
+    cmd /c "`"$c`" --version > `"$verOut`" 2> `"$verErr`""
+    $ver = ""
+    if (Test-Path $verOut) { $ver = Get-Content -Raw $verOut -ErrorAction SilentlyContinue }
+    if ($ver -match "buraaq 1\.0\.0 self-hosted") { $bq = $c; break }
 }
-if (-not $bq) { throw "bootstrap-fixpoint needs dist\buraaq.exe or a guest binary. Run scripts/pack-dist.ps1 first." }
+if (-not $bq) { throw "bootstrap-fixpoint needs a compiler whose --version is buraaq 1.0.0 self-hosted. Run scripts/pack-dist.ps1 first." }
 $clang = @(
     "$env:LOCALAPPDATA\buraaq\llvm\bin\clang.exe",
     "C:\Program Files\LLVM\bin\clang.exe"

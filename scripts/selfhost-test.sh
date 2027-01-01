@@ -71,7 +71,7 @@ find_stage0() {
     if [ -x "$c" ]; then
       ver="$("$c" --version 2>/dev/null || true)"
       if echo "$ver" | grep -q "sysroot: MISSING"; then continue; fi
-      if echo "$ver" | grep -q "self-hosted"; then
+      if echo "$ver" | grep -q "buraaq 1.0.0 self-hosted"; then
         echo "$c"
         return 0
       fi

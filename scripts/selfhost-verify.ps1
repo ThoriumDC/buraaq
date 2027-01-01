@@ -90,7 +90,7 @@ function Find-Compiler {
         if (Test-Path $c) {
             $v = Probe-Version $c
             if ($v -match "sysroot: MISSING") { continue }
-            if ($v -match "self-hosted") { return $c }
+            if ($v -match "buraaq 1\.0\.0 self-hosted") { return $c }
         }
     }
     $ir = Join-Path $Root "compiler-buraaq\boot\stage0.ll"
@@ -143,8 +143,8 @@ $verErr = Join-Path $Work "ver.err"
 $code = Invoke-Native $Bq @("--version") $verFile $verErr
 $ver = ""
 if (Test-Path $verFile) { $ver = Get-Content -Raw $verFile -ErrorAction SilentlyContinue }
-if ($code -ne 0 -or $ver -notmatch "self-hosted") {
-    throw "compiler --version must contain self-hosted, got '$ver'"
+if ($code -ne 0 -or $ver -notmatch "buraaq 1\.0\.0 self-hosted") {
+    throw "compiler --version must contain buraaq 1.0.0 self-hosted, got '$ver'"
 }
 Write-Host "PASS version self-hosted"
 

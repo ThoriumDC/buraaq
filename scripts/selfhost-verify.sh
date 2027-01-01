@@ -70,7 +70,7 @@ find_compiler() {
     if [ -x "$c" ]; then
       ver="$("$c" --version 2>/dev/null || true)"
       if echo "$ver" | grep -q "sysroot: MISSING"; then continue; fi
-      if echo "$ver" | grep -q "self-hosted"; then
+      if echo "$ver" | grep -q "buraaq 1.0.0 self-hosted"; then
         echo "$c"
         return 0
       fi
@@ -119,8 +119,8 @@ hide_rustc
 bq="$(find_compiler)"
 plant_sysroot "$bq"
 ver="$("$bq" --version 2>/dev/null || true)"
-if ! echo "$ver" | grep -q "self-hosted"; then
-  echo "compiler --version must contain self-hosted, got '$ver'" >&2
+if ! echo "$ver" | grep -q "buraaq 1.0.0 self-hosted"; then
+  echo "compiler --version must contain buraaq 1.0.0 self-hosted, got '$ver'" >&2
   exit 1
 fi
 echo "PASS version self-hosted"
